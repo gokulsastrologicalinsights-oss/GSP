@@ -4616,3 +4616,98 @@ textarea:focus,
   max-width: 100% !important;
   box-sizing: border-box;
 }
+
+
+/* Scheduler Dashboard Summary Strip (Phase 5) */
+.sd-dashboard-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: var(--card-bg, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+}
+
+.sd-metrics-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+
+.sd-metric-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.sd-metric-label {
+  font-size: 0.72rem;
+  opacity: 0.75;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.sd-metric-value {
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+
+.sd-next-time {
+  font-size: 0.85rem;
+}
+
+.sd-state-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sd-state-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.sd-state-active {
+  background: rgba(16, 185, 129, 0.18);
+  color: #10b981;
+}
+
+.sd-state-paused {
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+}
+
+.sd-state-stopped {
+  background: rgba(239, 68, 68, 0.2);
+  color: #ef4444;
+}
+
+.sd-platform-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sd-platform-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  background: rgba(99, 102, 241, 0.1);
+  border: 1px solid rgba(99, 102, 241, 0.25);
+}
+
+.sd-platform-pill.is-paused {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.3);
+}

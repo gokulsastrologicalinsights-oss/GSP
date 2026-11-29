@@ -12,7 +12,9 @@ from instagram_service import InstagramService
 def isolated_ig_db(tmp_path, monkeypatch):
     db_file = tmp_path / "test_ig_pub.db"
     monkeypatch.setenv("GSP_DB_PATH", str(db_file))
+    monkeypatch.setenv("GSP_MEDIA_STORAGE_ROOT", str(tmp_path))
     database.init_db()
+    scheduler_service.save_posting_schedule_settings("instagram:ig_1", publishing_approval_mode="AUTOMATIC")
     return tmp_path
 
 

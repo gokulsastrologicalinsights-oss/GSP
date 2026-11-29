@@ -2613,6 +2613,18 @@ document.addEventListener('DOMContentLoaded', () => {
     if (goalEl) {
       goalEl.textContent = String(currentScheduleSettings.weekly_goal ?? 14);
     }
+    const approvalModeSelect = document.getElementById("schedule-approval-mode-select");
+    const approvalModeHint = document.getElementById("schedule-approval-mode-hint");
+    const effectiveApprovalMode = (currentScheduleSettings.publishing_approval_mode || "MANUAL_APPROVAL").toUpperCase();
+    if (approvalModeSelect) {
+      approvalModeSelect.value = effectiveApprovalMode === "AUTOMATIC" ? "AUTOMATIC" : "MANUAL_APPROVAL";
+    }
+    if (approvalModeHint) {
+      approvalModeHint.textContent =
+        effectiveApprovalMode === "AUTOMATIC"
+          ? "AUTOMATIC: Scheduled and immediate posts publish without manual approval."
+          : "MANUAL_APPROVAL: Explicit approval is required before any post is published.";
+    }
 
     const enabledSet = new Set(currentScheduleSettings.enabled_days || [0, 1, 2, 3, 4, 5, 6]);
     const gridEl = document.getElementById("weekly-schedule-grid");
@@ -2682,6 +2694,16 @@ document.addEventListener('DOMContentLoaded', () => {
   if (tzSelect) {
     tzSelect.addEventListener("change", async () => {
       await saveScheduleSettings({ timezone: tzSelect.value });
+    });
+  }
+
+  const approvalModeSelect = document.getElementById("schedule-approval-mode-select");
+  if (approvalModeSelect) {
+    approvalModeSelect.addEventListener("change", async () => {
+      const saved = await saveScheduleSettings({ publishing_approval_mode: approvalModeSelect.value });
+      if (saved) {
+        await loadPostingSlots();
+      }
     });
   }
 
@@ -3111,6 +3133,90 @@ async function checkAccountHealth(platform = null) {
     return String(iso).slice(0, 10);
   }
 
+  async function fetchSchedulerDashboard() {
+    const ak = PUB_STATE.selectedChannel === "all" ? "" : `?account_key=${encodeURIComponent(PUB_STATE.selectedChannel)}`;
+    try {
+      const res = await fetch(`/api/scheduler/dashboard${ak}`);
+      if (!res.ok) return;
+      const d = await res.json();
+      const setTxt = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = String(val);
+      };
+      const counts = d.counts || {};
+      setTxt("sd-today-count", counts.todays_scheduled || 0);
+      setTxt("sd-pending-count", counts.pending_queue || 0);
+      setTxt("sd-published-count", counts.published || 0);
+      setTxt("sd-failed-count", (counts.failed || 0) + (counts.retry_waiting || 0) + (counts.auth_required || 0));
+      setTxt("sd-next-time", d.next_scheduled_at ? fmtDateIST(d.next_scheduled_at) : "None");
+
+      const badge = document.getElementById("sd-state-badge");
+      const toggleBtn = document.getElementById("sd-toggle-pause-btn");
+      if (badge && toggleBtn) {
+        if (d.global_kill_switch) {
+          badge.textContent = "EMERGENCY STOP";
+          badge.className = "sd-state-badge sd-state-stopped";
+          toggleBtn.disabled = true;
+        } else if (d.scheduler_paused) {
+          badge.textContent = "PAUSED";
+          badge.className = "sd-state-badge sd-state-paused";
+          toggleBtn.textContent = "Resume";
+          toggleBtn.disabled = false;
+          toggleBtn.dataset.paused = "true";
+        } else {
+          badge.textContent = "ACTIVE";
+          badge.className = "sd-state-badge sd-state-active";
+          toggleBtn.textContent = "Pause";
+          toggleBtn.disabled = false;
+          toggleBtn.dataset.paused = "false";
+        }
+      }
+
+      const pillsEl = document.getElementById("sd-platform-pills");
+      if (pillsEl) {
+        const plats = d.platform_status || [];
+        pillsEl.innerHTML = plats
+          .map((ps) => {
+            const icon = PLATFORM_ICON[ps.platform] || "📢";
+            const statusTxt = ps.is_paused ? "Paused" : "Active";
+            const retryTxt = ps.retry_waiting_count > 0 ? ` • ↻${ps.retry_waiting_count}` : "";
+            return `
+              <div class="sd-platform-pill ${ps.is_paused ? "is-paused" : ""}">
+                <span>${icon} <strong>${esc(ps.platform)}</strong>: ${ps.queued_count} queued (${ps.published_today}/${ps.daily_limit} today)${retryTxt}</span>
+                <button type="button" class="btn btn-secondary btn-xs sd-plat-pause-btn" data-account="${esc(ps.account_key)}" data-paused="${ps.is_paused ? "true" : "false"}">${ps.is_paused ? "Resume" : "Pause"}</button>
+              </div>
+            `;
+          })
+          .join("");
+        pillsEl.querySelectorAll(".sd-plat-pause-btn").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const isPaused = btn.dataset.paused === "true";
+            const endpoint = isPaused ? "/api/scheduler/resume" : "/api/scheduler/pause";
+            await fetch(endpoint, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ account_key: btn.dataset.account }),
+            });
+            await fetchSchedulerDashboard();
+          });
+        });
+      }
+    } catch (err) {
+      console.error("Scheduler dashboard error:", err);
+    }
+  }
+
+  document.getElementById("sd-toggle-pause-btn")?.addEventListener("click", async (e) => {
+    const isPaused = e.currentTarget.dataset.paused === "true";
+    const endpoint = isPaused ? "/api/scheduler/resume" : "/api/scheduler/pause";
+    await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ account_key: null }),
+    });
+    await fetchSchedulerDashboard();
+  });
+
   async function fetchWorkspace() {
     const ak = PUB_STATE.selectedChannel === "all" ? "" : `?account_key=${encodeURIComponent(PUB_STATE.selectedChannel)}`;
     try {
@@ -3121,6 +3227,7 @@ async function checkAccountHealth(platform = null) {
       PUB_STATE.posts = data.posts || [];
       PUB_STATE.counts = data.counts || { queue: 0, drafts: 0, approvals: 0, sent: 0 };
       renderAll();
+      fetchSchedulerDashboard();
     } catch (err) {
       console.error("Publishing workspace error:", err);
     }
@@ -3337,6 +3444,7 @@ async function checkAccountHealth(platform = null) {
                 <button type="button" class="pub-menu-item pub-act-duplicate" data-id="${p.id}" role="menuitem">❐ Duplicate Post</button>
                 ${canMoveDraft ? `<button type="button" class="pub-menu-item pub-act-draft" data-id="${p.id}" role="menuitem">📝 Move to Drafts</button>` : ""}
                 ${canPublishNow ? `<button type="button" class="pub-menu-item pub-act-recurring" data-id="${p.id}" role="menuitem">🔁 Make Recurring</button>` : ""}
+                ${canReschedule ? `<button type="button" class="pub-menu-item pub-act-prioritize" data-id="${p.id}" role="menuitem">⚡ Prioritize Post</button>` : ""}
                 ${canReschedule ? `<button type="button" class="pub-menu-item pub-act-reorder-up" data-id="${p.id}" role="menuitem">↑ Move Up</button>` : ""}
                 ${canReschedule ? `<button type="button" class="pub-menu-item pub-act-reorder-down" data-id="${p.id}" role="menuitem">↓ Move Down</button>` : ""}
                 <button type="button" class="pub-menu-item pub-act-details" data-id="${p.id}" role="menuitem">ℹ View Post Details</button>
@@ -3512,18 +3620,28 @@ async function checkAccountHealth(platform = null) {
           return;
         }
         if (!srcPost.scheduled_at || !dstPost.scheduled_at) return;
-        const srcTime = srcPost.scheduled_at;
-        const dstTime = dstPost.scheduled_at;
-        await fetch(`/api/auto-post/posts/${srcPost.id}/reschedule`, {
-          method: "PUT",
+        const lane = PUB_STATE.posts
+          .filter((x) => x.account_key === srcPost.account_key && x.scheduled_at && QUEUE_SET.has(x.status))
+          .sort((a, b) => String(a.scheduled_at).localeCompare(String(b.scheduled_at)));
+        const srcIdx = lane.findIndex((x) => x.id === srcPost.id);
+        const dstIdx = lane.findIndex((x) => x.id === dstPost.id);
+        if (srcIdx < 0 || dstIdx < 0) return;
+        const [moved] = lane.splice(srcIdx, 1);
+        lane.splice(dstIdx, 0, moved);
+        const res = await fetch("/api/scheduler/queue/reorder", {
+          method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ scheduled_at: dstTime }),
+          body: JSON.stringify({
+            account_key: srcPost.account_key,
+            ordered_post_ids: lane.map((x) => x.id),
+            reassign_slots: true,
+          }),
         });
-        await fetch(`/api/auto-post/posts/${dstPost.id}/reschedule`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ scheduled_at: srcTime }),
-        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          if (window.GSPUI) window.GSPUI.toast(err.detail || "Failed to reorder queue", "error");
+          return;
+        }
         if (window.GSPUI) window.GSPUI.toast("Queue order updated", "success");
         await fetchWorkspace();
       });
@@ -3867,8 +3985,8 @@ async function checkAccountHealth(platform = null) {
     const title = document.getElementById("pub-modal-title");
     const body = document.getElementById("pub-modal-body");
     if (!modal || !body) return;
-    title.textContent = mode === "schedule" || mode === "queue" ? "Schedule / Add to Queue" : "Create Draft Post";
-    const defaultStatus = mode === "draft" ? "draft" : "scheduled";
+    title.textContent = mode === "schedule" || mode === "queue" ? "Smart Schedule Post" : "Create / Smart Schedule Post";
+    const defaultMode = mode === "draft" ? "draft" : "next_available";
     body.innerHTML = `
       <div style="display:grid;gap:10px;">
         <div>
@@ -3880,10 +3998,31 @@ async function checkAccountHealth(platform = null) {
           </select>
         </div>
         <div>
+          <label style="display:block;font-weight:600;margin-bottom:4px;">Scheduling Mode</label>
+          <select id="pub-new-smart-mode" class="form-control">
+            <option value="next_available" ${defaultMode === "next_available" ? "selected" : ""}>Next Available Slot</option>
+            <option value="best_time">Best Available Time</option>
+            <option value="after_queue">Add After Existing Queue</option>
+            <option value="prioritize">Prioritize Post (Front of Queue)</option>
+            <option value="immediate">Publish Immediately</option>
+            <option value="specific">Specific Date &amp; Time</option>
+            <option value="recurring">Recurring Schedule</option>
+            <option value="draft" ${defaultMode === "draft" ? "selected" : ""}>Save as Draft</option>
+          </select>
+        </div>
+        <div id="pub-new-recurrence-wrap" style="display:none;">
+          <label style="display:block;font-weight:600;margin-bottom:4px;">Recurrence Frequency</label>
+          <select id="pub-new-recurrence-freq" class="form-control">
+            <option value="daily">Daily</option>
+            <option value="weekly" selected>Weekly</option>
+            <option value="monthly">Monthly</option>
+          </select>
+        </div>
+        <div>
           <label style="display:block;font-weight:600;margin-bottom:4px;">Caption</label>
           <textarea id="pub-new-caption" class="form-control" rows="3" placeholder="Write your post caption..."></textarea>
         </div>
-        <div>
+        <div id="pub-new-time-wrap">
           <label style="display:block;font-weight:600;margin-bottom:4px;">Scheduled Date &amp; Time (Asia/Kolkata)</label>
           <input id="pub-new-time" type="datetime-local" class="form-control" />
         </div>
@@ -3892,6 +4031,17 @@ async function checkAccountHealth(platform = null) {
         </div>
       </div>
     `;
+    const modeSelect = document.getElementById("pub-new-smart-mode");
+    const recWrap = document.getElementById("pub-new-recurrence-wrap");
+    const timeWrap = document.getElementById("pub-new-time-wrap");
+    const syncModeFields = () => {
+      const m = modeSelect?.value || "next_available";
+      if (recWrap) recWrap.style.display = m === "recurring" ? "block" : "none";
+      if (timeWrap) timeWrap.style.display = (m === "specific" || m === "recurring" || m === "draft") ? "block" : "none";
+    };
+    modeSelect?.addEventListener("change", syncModeFields);
+    syncModeFields();
+
     modal.classList.remove("hidden");
     document.getElementById("pub-create-submit-btn")?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
@@ -3903,28 +4053,40 @@ async function checkAccountHealth(platform = null) {
         const account_key = document.getElementById("pub-new-channel").value;
         const caption = document.getElementById("pub-new-caption").value;
         const dt = document.getElementById("pub-new-time").value;
-        const res = await fetch("/api/publishing/posts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            account_key,
-            status: defaultStatus,
-            caption,
-            scheduled_at: dt ? `${dt}:00` : undefined,
-          }),
-        });
+        const selectedMode = modeSelect?.value || "next_available";
+        let res;
+        if (selectedMode === "draft") {
+          res = await fetch("/api/publishing/posts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              account_key,
+              status: "draft",
+              caption,
+              scheduled_at: dt ? `${dt}:00` : undefined,
+            }),
+          });
+        } else {
+          res = await fetch("/api/scheduler/smart-schedule", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              account_key,
+              mode: selectedMode,
+              caption,
+              scheduled_at: dt ? `${dt}:00` : undefined,
+              recurrence_rule: selectedMode === "recurring" ? document.getElementById("pub-new-recurrence-freq")?.value : undefined,
+            }),
+          });
+        }
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           if (window.GSPUI) window.GSPUI.toast(data.detail || "Failed to create post", "error");
           return;
         }
         modal.classList.add("hidden");
-        if (window.GSPUI) window.GSPUI.toast("Post scheduled", "success");
-        if (data.post && typeof window.insertScheduledPostsIntoWorkspace === "function") {
-          window.insertScheduledPostsIntoWorkspace([data.post]);
-        } else {
-          await fetchWorkspace();
-        }
+        if (window.GSPUI) window.GSPUI.toast(selectedMode === "draft" ? "Draft saved" : "Post smart-scheduled", "success");
+        await fetchWorkspace();
       } finally {
         btn.disabled = false;
         btn.textContent = origText;
@@ -3951,8 +4113,14 @@ async function checkAccountHealth(platform = null) {
       if (window.GSPUI) window.GSPUI.toast("Moved to Drafts", "info");
     }));
     root.querySelectorAll(".pub-act-approve").forEach((b) => b.addEventListener("click", async () => {
-      await apiPatchPost(Number(b.dataset.id), { status: "scheduled" });
+      await fetch(`/api/scheduler/posts/${Number(b.dataset.id)}/approve`, { method: "POST" });
       if (window.GSPUI) window.GSPUI.toast("Post approved and scheduled", "success");
+      await fetchWorkspace();
+    }));
+    root.querySelectorAll(".pub-act-prioritize").forEach((b) => b.addEventListener("click", async () => {
+      const res = await fetch(`/api/scheduler/posts/${Number(b.dataset.id)}/prioritize`, { method: "POST" });
+      if (res.ok && window.GSPUI) window.GSPUI.toast("Post prioritized to front of queue", "success");
+      await fetchWorkspace();
     }));
     root.querySelectorAll(".pub-act-remove").forEach((b) => b.addEventListener("click", async () => {
       const ok = window.GSPUI
@@ -4043,17 +4211,23 @@ async function checkAccountHealth(platform = null) {
         if (window.GSPUI) window.GSPUI.toast("Cannot move further in this account lane", "info");
         return;
       }
-      const other = lane[swapIdx];
-      await fetch(`/api/auto-post/posts/${p.id}/reschedule`, {
-        method: "PUT",
+      const tmp = lane[idx];
+      lane[idx] = lane[swapIdx];
+      lane[swapIdx] = tmp;
+      const res = await fetch("/api/scheduler/queue/reorder", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scheduled_at: other.scheduled_at }),
+        body: JSON.stringify({
+          account_key: p.account_key,
+          ordered_post_ids: lane.map((x) => x.id),
+          reassign_slots: true,
+        }),
       });
-      await fetch(`/api/auto-post/posts/${other.id}/reschedule`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scheduled_at: p.scheduled_at }),
-      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (window.GSPUI) window.GSPUI.toast(err.detail || "Failed to reorder queue", "error");
+        return;
+      }
       if (window.GSPUI) window.GSPUI.toast("Queue order updated", "success");
       await fetchWorkspace();
     };
@@ -4151,7 +4325,7 @@ async function checkAccountHealth(platform = null) {
     });
 
     document.getElementById("pub-new-post-btn")?.addEventListener("click", () => {
-      document.getElementById("pub-new-post-menu")?.classList.toggle("hidden");
+      openNewPostModal("schedule");
     });
 
     document.querySelectorAll(".pub-quick-item").forEach((item) => {

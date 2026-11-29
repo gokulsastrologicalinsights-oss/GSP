@@ -80,8 +80,21 @@ def init_db():
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_reply_enabled', 'false')")
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('ig_auto_reply_enabled', 'false')")
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_auto_reply_enabled', 'false')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_comment_sync_enabled', 'true')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_sync_interval_minutes', '15')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_daily_quota_limit', '10000')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_reply_quota_reserve', '1500')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_quota_used_today', '0')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_quota_date', '')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_quota_exhausted_until', '')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_last_sync_at', '')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_last_successful_sync_at', '')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_next_sync_at', '')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_sync_backoff_seconds', '0')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('yt_last_error', '')")
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('safe_test_mode', 'true')")
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('global_kill_switch', 'false')")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('scheduler_paused', 'false')")
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('ui_theme', 'dark')")
     for _p_prefix in ("fb", "ig", "yt"):
         cursor.execute(f"INSERT OR IGNORE INTO settings (key, value) VALUES ('{_p_prefix}_praise_enabled', 'true')")
@@ -287,6 +300,17 @@ def init_db():
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
     """)
+    for col_def in [
+        "ALTER TABLE posting_schedule_settings ADD COLUMN min_interval_minutes INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE posting_schedule_settings ADD COLUMN daily_limit INTEGER NOT NULL DEFAULT 24",
+        "ALTER TABLE posting_schedule_settings ADD COLUMN is_paused INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE posting_schedule_settings ADD COLUMN best_times_json TEXT",
+        "ALTER TABLE posting_schedule_settings ADD COLUMN publishing_approval_mode TEXT NOT NULL DEFAULT 'MANUAL_APPROVAL'",
+    ]:
+        try:
+            cursor.execute(col_def)
+        except Exception:
+            pass
 
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS scheduled_posts (
@@ -327,6 +351,13 @@ def init_db():
         "ALTER TABLE scheduled_posts ADD COLUMN last_attempt_at TEXT",
         "ALTER TABLE scheduled_posts ADD COLUMN next_retry_at TEXT",
         "ALTER TABLE scheduled_posts ADD COLUMN error_category TEXT",
+        "ALTER TABLE scheduled_posts ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE scheduled_posts ADD COLUMN queue_order INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE scheduled_posts ADD COLUMN scheduling_mode TEXT NOT NULL DEFAULT 'next_available'",
+        "ALTER TABLE scheduled_posts ADD COLUMN recurrence_rule TEXT",
+        "ALTER TABLE scheduled_posts ADD COLUMN recurrence_parent_id INTEGER",
+        "ALTER TABLE scheduled_posts ADD COLUMN content_hash TEXT",
+        "ALTER TABLE scheduled_posts ADD COLUMN manual_approved INTEGER NOT NULL DEFAULT 0",
     ]:
         try:
             cursor.execute(col_def)
@@ -3373,9 +3404,28 @@ def send_inbox_reply(
             from instagram_service import InstagramService
             api_res = InstagramService.send_reply(cid, text, access_token)
         elif plat == "youtube":
-            from youtube_service import YouTubeService
+            from youtube_service import YouTubeService, YT_REPLY_INSERT_COST
+            quota_ok, quota_msg = YouTubeService.can_send_youtube_reply()
+            if not quota_ok:
+                with _approval_lock:
+                    c_rel = get_connection()
+                    c_rel.execute("DELETE FROM reply_rate_log WHERE comment_id = ?", (cid,))
+                    c_rel.commit()
+                    c_rel.close()
+                return {
+                    "success": False,
+                    "safe_test_mode": False,
+                    "dispatched": False,
+                    "quota_blocked": True,
+                    "status": "quota_blocked",
+                    "reason": "youtube_quota_exhausted",
+                    "error": quota_msg,
+                }
             valid_token = YouTubeService.get_valid_access_token(resolved_account_id) or access_token
+            YouTubeService.record_quota_usage(YT_REPLY_INSERT_COST)
             api_res = YouTubeService.send_reply(cid, text, valid_token)
+            if isinstance((api_res or {}).get("error"), dict) and YouTubeService.is_quota_error(api_res["error"]):
+                YouTubeService.mark_quota_exhausted()
             access_token = valid_token
     except Exception as exc:
         network_error = str(exc)
@@ -3483,7 +3533,47 @@ def send_inbox_reply(
                     "error": f"Network outcome uncertain ({network_error}). Platform state checked; manual verification required before retrying.",
                 }
 
-            err_msg = str((api_res or {}).get("error") or "Platform API rejected reply")
+            raw_err = (api_res or {}).get("error")
+            is_yt_quota = False
+            if plat == "youtube" and isinstance(raw_err, dict):
+                from youtube_service import YouTubeService
+                err_msg = YouTubeService._format_api_error(raw_err)
+                is_yt_quota = YouTubeService.is_quota_error(raw_err)
+            else:
+                err_msg = str(raw_err or "Platform API rejected reply")
+
+            if is_yt_quota:
+                c.execute(
+                    "UPDATE activities SET status = 'quota_blocked', api_error = ? WHERE id = ?",
+                    (err_msg, act["id"]),
+                )
+                c.execute(
+                    "UPDATE approval_queue SET publishing_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (err_msg, aq_id),
+                )
+                _record_publishing_attempt_with_cursor(
+                    c,
+                    approval_queue_id=aq_id,
+                    platform=plat,
+                    account_id=resolved_account_id,
+                    comment_id=cid,
+                    final_reply=text,
+                    attempt_status="quota_blocked",
+                    validation_result="passed",
+                    error_details=err_msg,
+                    target_type=_PLATFORM_TARGET_TYPE.get(plat, "unknown"),
+                )
+                conn.commit()
+                return {
+                    "success": False,
+                    "safe_test_mode": False,
+                    "dispatched": False,
+                    "quota_blocked": True,
+                    "status": "quota_blocked",
+                    "reason": "youtube_quota_exhausted",
+                    "error": err_msg,
+                }
+
             c.execute(
                 "UPDATE activities SET status = 'failed', api_error = ? WHERE id = ?",
                 (err_msg, act["id"]),
@@ -3577,6 +3667,11 @@ def process_queued_manual_replies() -> Dict[str, Any]:
             conn.execute(
                 "UPDATE queued_manual_replies SET status = 'sent', dispatched_at = CURRENT_TIMESTAMP, error_message = NULL WHERE id = ?",
                 (item["id"],),
+            )
+        elif res.get("quota_blocked"):
+            conn.execute(
+                "UPDATE queued_manual_replies SET status = 'quota_blocked', error_message = ? WHERE id = ?",
+                ((res.get("error") or "YouTube API quota exhausted")[:500], item["id"]),
             )
         else:
             conn.execute(

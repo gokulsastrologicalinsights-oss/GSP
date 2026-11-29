@@ -1,10 +1,12 @@
 @echo off
 setlocal
-title Gokul Social Publisher (GSP)
+title Gokul Social Publisher (GSP) - Development
 cd /d "%~dp0"
 
+set "GSP_DB_PATH=%~dp0gsp.db"
+
 echo ============================================
-echo   Gokul Social Publisher (GSP) - Launcher
+echo   Gokul Social Publisher (GSP) - Development
 echo ============================================
 echo.
 
@@ -28,23 +30,20 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-where cloudflared >nul 2>nul
-if %errorlevel% equ 0 (
-    echo Starting Cloudflare Tunnel for Instagram Reels...
-    if exist cloudflared.log del /f /q cloudflared.log >nul 2>nul
-    start /min "GSP Cloudflare Tunnel" cmd /c "cloudflared tunnel --url http://127.0.0.1:8088 > cloudflared.log 2>&1"
-    python -c "import re, time, os, database; pat = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com'); url = None; [ (url := pat.search(open('cloudflared.log', encoding='utf-8', errors='ignore').read()).group(0)) if os.path.exists('cloudflared.log') and pat.search(open('cloudflared.log', encoding='utf-8', errors='ignore').read()) else time.sleep(0.5) for _ in range(30) if not url ]; database.set_setting('public_media_base_url', url) if url else None; print('[OK] Tunnel URL saved:', url) if url else print('[WARN] Tunnel URL not detected yet; check cloudflared.log')"
+echo [INFO] Local-first mode: no automatic public tunnel started.
+if defined GSP_PUBLIC_MEDIA_BASE_URL (
+    echo [INFO] Using explicit GSP_PUBLIC_MEDIA_BASE_URL=%GSP_PUBLIC_MEDIA_BASE_URL%
 ) else (
-    echo [WARN] cloudflared not found in PATH. Facebook and YouTube will work; Instagram Reels requires cloudflared.
+    echo [INFO] Instagram Reels public media URL is optional via GSP_PUBLIC_MEDIA_BASE_URL.
 )
 
 echo.
-echo Starting GSP server on http://127.0.0.1:8088 ...
+echo Starting GSP Development server on http://127.0.0.1:8088 ...
+echo Database: %GSP_DB_PATH%
 echo Press Ctrl+C in this window to stop the server.
 echo.
 
 start "" http://127.0.0.1:8088
 python -m uvicorn main:app --host 127.0.0.1 --port 8088
 
-taskkill /FI "WINDOWTITLE eq GSP Cloudflare Tunnel*" /T /F >nul 2>nul
 pause

@@ -78,6 +78,7 @@ def test_platform_media_validation():
 
 def test_bulk_upload_schedule_reschedule_and_persistence(tmp_path):
     client = TestClient(main.app)
+    scheduler_service.save_posting_schedule_settings("facebook:page_1", publishing_approval_mode="AUTOMATIC")
 
     # 1. Configure posting slots for facebook:page_1
     slots_res = client.post(

@@ -37,8 +37,8 @@ def _run_ig_sync_if_enabled():
 
 def _run_yt_sync_if_enabled():
     settings = database.get_settings()
-    if settings.get("yt_auto_reply_enabled") == "true":
-        YouTubeService.sync_youtube_comments()
+    if settings.get("yt_comment_sync_enabled", "true") == "true":
+        YouTubeService.sync_youtube_comments(force=False)
 
 
 async def _facebook_background_sync_loop():
@@ -239,6 +239,8 @@ def get_status():
         "auto_reply_enabled": settings.get("auto_reply_enabled") == "true",
         "ig_auto_reply_enabled": settings.get("ig_auto_reply_enabled", "false") == "true",
         "yt_auto_reply_enabled": settings.get("yt_auto_reply_enabled", "false") == "true",
+        "yt_comment_sync_enabled": settings.get("yt_comment_sync_enabled", "true") == "true",
+        "yt_quota_status": YouTubeService.get_quota_status(),
         "safe_test_mode": settings.get("safe_test_mode") == "true",
         "global_kill_switch": settings.get("global_kill_switch", "false") == "true",
         "ui_theme": settings.get("ui_theme", "dark"),
@@ -252,12 +254,35 @@ def get_status():
 
 @app.post("/api/settings")
 def update_setting(update: SettingUpdate):
-    if update.key not in ["auto_reply_enabled", "ig_auto_reply_enabled", "yt_auto_reply_enabled", "safe_test_mode", "global_kill_switch", "ui_theme"]:
+    allowed_keys = {
+        "auto_reply_enabled",
+        "ig_auto_reply_enabled",
+        "yt_auto_reply_enabled",
+        "yt_comment_sync_enabled",
+        "yt_sync_interval_minutes",
+        "yt_daily_quota_limit",
+        "yt_reply_quota_reserve",
+        "safe_test_mode",
+        "global_kill_switch",
+        "ui_theme",
+    }
+    if update.key not in allowed_keys:
         raise HTTPException(status_code=400, detail="Invalid setting key")
+    if update.key == "yt_sync_interval_minutes":
+        try:
+            val = max(5, int(update.value))
+            update.value = str(val)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="yt_sync_interval_minutes must be an integer >= 5")
     if update.key == "ui_theme" and update.value not in ("light", "dark"):
         raise HTTPException(status_code=400, detail="ui_theme must be 'light' or 'dark'")
     database.set_setting(update.key, update.value)
     return {"success": True, "key": update.key, "value": update.value}
+
+
+@app.get("/api/youtube/quota-status")
+def get_youtube_quota_status():
+    return YouTubeService.get_quota_status()
 
 @app.get("/api/accounts")
 def get_accounts():
@@ -1475,6 +1500,11 @@ class ScheduleSettingsUpdateRequest(BaseModel):
     timezone: Optional[str] = None
     weekly_goal: Optional[int] = None
     enabled_days: Optional[List[int]] = None
+    min_interval_minutes: Optional[int] = None
+    daily_limit: Optional[int] = None
+    is_paused: Optional[bool] = None
+    best_times: Optional[List[str]] = None
+    publishing_approval_mode: Optional[str] = None
 
 
 @app.post("/api/auto-post/schedule-settings")
@@ -1485,6 +1515,11 @@ def save_schedule_settings_endpoint(req: ScheduleSettingsUpdateRequest):
             timezone=req.timezone,
             weekly_goal=req.weekly_goal,
             enabled_days=req.enabled_days,
+            min_interval_minutes=req.min_interval_minutes,
+            daily_limit=req.daily_limit,
+            is_paused=req.is_paused,
+            best_times=req.best_times,
+            publishing_approval_mode=req.publishing_approval_mode,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1624,6 +1659,102 @@ def create_publishing_post_endpoint(req: CreatePublishingPostRequest):
     if err:
         raise HTTPException(status_code=400, detail=err)
     return {"post": created}
+
+
+class SmartScheduleRequest(BaseModel):
+    account_key: str = "facebook:default"
+    platform: Optional[str] = None
+    mode: str = "next_available"
+    caption: str = ""
+    hashtags: str = ""
+    category: str = "General Astrology"
+    scheduled_at: Optional[str] = None
+    original_filename: str = "custom_post.mp4"
+    media_path: str = ""
+    zodiac_index: int = 0
+    zodiac_tamil: str = ""
+    zodiac_english: str = "Custom"
+    priority: int = 0
+    recurrence_rule: Optional[str] = None
+    allow_duplicate: bool = False
+    require_manual_approval: bool = False
+    manual_approved: bool = False
+    status: Optional[str] = None
+
+
+class ReorderQueueRequest(BaseModel):
+    account_key: str
+    ordered_post_ids: List[int]
+    reassign_slots: bool = True
+
+
+class SchedulerPauseRequest(BaseModel):
+    account_key: Optional[str] = None
+
+
+@app.get("/api/scheduler/dashboard")
+def get_scheduler_dashboard_endpoint(account_key: Optional[str] = None):
+    return scheduler_service.get_scheduler_dashboard(account_key=account_key)
+
+
+@app.post("/api/scheduler/smart-schedule")
+def smart_schedule_endpoint(req: SmartScheduleRequest):
+    created, err = scheduler_service.smart_schedule_post(req.model_dump())
+    if err:
+        code = 409 if ("conflict" in err.lower() or "duplicate" in err.lower() or "limit" in err.lower()) else 400
+        raise HTTPException(status_code=code, detail=err)
+    return {"post": created}
+
+
+@app.post("/api/scheduler/queue/reorder")
+def reorder_queue_endpoint(req: ReorderQueueRequest):
+    updated, err = scheduler_service.reorder_queue(
+        req.account_key, req.ordered_post_ids, reassign_slots=req.reassign_slots
+    )
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return {"posts": updated}
+
+
+@app.post("/api/scheduler/posts/{post_id}/prioritize")
+def prioritize_post_endpoint(post_id: int):
+    updated, err = scheduler_service.prioritize_post(post_id)
+    if err:
+        code = 404 if "not found" in err.lower() else 400
+        raise HTTPException(status_code=code, detail=err)
+    return {"post": updated}
+
+
+@app.post("/api/scheduler/posts/{post_id}/approve")
+def approve_scheduled_post_endpoint(post_id: int):
+    conn = database.get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Scheduled post not found")
+    cur.execute(
+        "UPDATE scheduled_posts SET manual_approved = 1, status = 'scheduled', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (post_id,),
+    )
+    conn.commit()
+    cur.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
+    updated = dict(cur.fetchone())
+    conn.close()
+    return {"post": updated}
+
+
+@app.post("/api/scheduler/pause")
+def pause_scheduler_endpoint(req: Optional[SchedulerPauseRequest] = None):
+    ak = req.account_key if req else None
+    return scheduler_service.pause_scheduler(account_key=ak)
+
+
+@app.post("/api/scheduler/resume")
+def resume_scheduler_endpoint(req: Optional[SchedulerPauseRequest] = None):
+    ak = req.account_key if req else None
+    return scheduler_service.resume_scheduler(account_key=ak)
 
 
 def _check_platform_health(platform: str) -> dict:
@@ -1796,7 +1927,14 @@ def refresh_account_authorization(platform: str):
     if not acc or not acc.get("account_id"):
         raise HTTPException(status_code=404, detail="No connected YouTube account found.")
     try:
-        YouTubeService.refresh_access_token(acc["account_id"])
+        tok_data = YouTubeService.get_account_token_data(acc["account_id"]) or {}
+        rt = tok_data.get("refresh_token")
+        if not rt:
+            raise ValueError("No refresh token stored")
+        ref = YouTubeService.refresh_access_token(rt)
+        if ref.get("error") or not ref.get("access_token"):
+            raise ValueError((ref.get("error") or {}).get("message") or "Refresh failed")
+        YouTubeService.update_account_access_token(acc["account_id"], ref["access_token"])
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Token refresh failed: {type(exc).__name__}")
     return {"account": _check_platform_health("youtube")}

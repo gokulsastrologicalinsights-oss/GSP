@@ -10,6 +10,7 @@ def isolated_rel_db(tmp_path, monkeypatch):
     db_file = tmp_path / "test_rel.db"
     monkeypatch.setenv("GSP_DB_PATH", str(db_file))
     database.init_db()
+    scheduler_service.save_posting_schedule_settings("facebook:p1", publishing_approval_mode="AUTOMATIC")
     return tmp_path
 
 
@@ -75,3 +76,79 @@ def test_restart_recovery_and_cancelled_protection(isolated_rel_db):
     assert after["facebook"]["status"] == "retry_waiting"
     assert after["instagram"]["status"] == "cancelled"
     assert after["youtube"]["status"] == "published_safe_mode"
+
+
+def test_atomic_publish_post_now_claim_and_uncertain_outcome(isolated_rel_db, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    database.set_setting("global_kill_switch", "false")
+    database.set_setting("safe_test_mode", "false")
+
+    p1, _ = scheduler_service.create_publishing_post({
+        "account_key": "facebook:p1",
+        "platform": "facebook",
+        "status": "scheduled",
+        "caption": "Atomic Claim Test",
+    })
+    pid = p1["id"]
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    class SlowAdapter:
+        def publish(self, post, safe_mode=True):
+            calls.append(post["id"])
+            entered.set()
+            release.wait(timeout=5)
+            return {"success": True, "status": "published", "external_post_id": f"fb_{post['id']}", "permalink": "https://fb.local/ok"}
+
+    monkeypatch.setattr(scheduler_service, "get_platform_adapter", lambda plat: SlowAdapter())
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f1 = ex.submit(scheduler_service.publish_post_now, pid)
+        assert entered.wait(timeout=3)
+        f2 = ex.submit(scheduler_service.publish_post_now, pid)
+        r2, e2 = f2.result(timeout=3)
+        assert r2 is None and "publishing" in e2.lower()
+        release.set()
+        r1, e1 = f1.result(timeout=3)
+        assert e1 is None and r1["status"] == "published"
+        assert calls == [pid]
+
+    # Uncertain timeout must stay 'publishing' and block re-claim
+    p2, _ = scheduler_service.create_publishing_post({
+        "account_key": "facebook:p1",
+        "platform": "facebook",
+        "status": "scheduled",
+        "caption": "Uncertain Timeout Test",
+    })
+    class UncertainAdapter:
+        def publish(self, post, safe_mode=True):
+            return {"success": False, "status": "failed", "error": "Facebook upload outcome uncertain: timeout"}
+
+    monkeypatch.setattr(scheduler_service, "get_platform_adapter", lambda plat: UncertainAdapter())
+    ru, eu = scheduler_service.publish_post_now(p2["id"])
+    assert ru is None and "uncertain" in eu.lower()
+    ru2, eu2 = scheduler_service.publish_post_now(p2["id"])
+    assert ru2 is None and "publishing" in eu2.lower()
+
+
+def test_resolve_media_path_isolation_and_security(tmp_path):
+    import os
+    import temp_media_service
+
+    root = os.path.realpath(str(tmp_path / "media_storage"))
+    ap = os.path.join(root, "auto_post", "b1")
+    os.makedirs(ap, exist_ok=True)
+    clip = os.path.join(ap, "clip.mp4")
+    with open(clip, "wb") as f:
+        f.write(b"123")
+
+    expected = os.path.realpath(clip)
+    assert temp_media_service.resolve_media_path(clip, allowed_root=root) == expected
+    assert temp_media_service.resolve_media_path(r"D:\GAI\GSP\media_storage\auto_post\b1\clip.mp4", allowed_root=root) == expected
+    assert temp_media_service.resolve_media_path("media_storage/auto_post/b1/clip.mp4", allowed_root=root) == expected
+    assert temp_media_service.resolve_media_path(r"..\clip.mp4", allowed_root=root) is None
+    assert temp_media_service.resolve_media_path(os.path.join(root, "..", "outside.mp4"), allowed_root=root) is None
+    assert temp_media_service.resolve_media_path(r"C:\Windows\System32\drivers\etc\hosts", allowed_root=root) is None

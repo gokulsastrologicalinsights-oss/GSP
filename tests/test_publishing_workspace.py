@@ -16,6 +16,11 @@ def test_publishing_workspace_endpoint():
 
 
 def test_create_edit_and_publish_now_safe_mode():
+    # Explicitly enable AUTOMATIC mode for this account to test direct draft->scheduled->publish-now flow
+    client.post(
+        "/api/auto-post/schedule-settings",
+        json={"account_key": "facebook:default", "publishing_approval_mode": "AUTOMATIC"},
+    )
     # Create draft
     res = client.post(
         "/api/publishing/posts",

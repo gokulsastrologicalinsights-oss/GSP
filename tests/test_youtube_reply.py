@@ -180,10 +180,11 @@ def test_youtube_video_and_comment_retrieval_and_live_reply_operation():
         },
     }
 
-    with patch("youtube_service.requests.get", side_effect=[playlist_resp, comment_threads_resp]), \
+    with patch("youtube_service.requests.get", return_value=comment_threads_resp) as mock_get, \
          patch("youtube_service.requests.post", return_value=reply_resp) as mock_post:
         sync_res = client.post("/api/youtube/sync")
 
+    mock_get.assert_called_once()
     assert sync_res.status_code == 200
     data = sync_res.json()
     assert data["success"] is True
@@ -221,24 +222,21 @@ def test_youtube_quota_and_disabled_comments_graceful_handling():
     assert sync_res.json()["success"] is False
     assert "quota" in sync_res.json()["error"].lower()
 
-    # 2. Disabled comments on a video: should skip video gracefully without crashing
-    playlist_resp = MagicMock()
-    playlist_resp.json.return_value = {
-        "items": [{"contentDetails": {"videoId": "vid_disabled"}}]
-    }
-    disabled_resp = MagicMock()
-    disabled_resp.json.return_value = {
-        "error": {
-            "code": 403,
-            "message": "The comment is disabled on this video.",
-            "errors": [{"reason": "commentsDisabled"}],
-        }
-    }
-    with patch("youtube_service.requests.get", side_effect=[playlist_resp, disabled_resp]):
+    # 2. Quota status check after quotaExceeded -> automatic cooldown active
+    qs_res = client.get("/api/youtube/quota-status")
+    assert qs_res.status_code == 200
+    assert qs_res.json()["quota_exhausted"] is True
+    assert qs_res.json()["manual_replies_available"] is False
+    # Subsequent sync does NOT hit requests.get while in cooldown
+    with patch("youtube_service.requests.get") as mock_get_cooldown:
         sync_res2 = client.post("/api/youtube/sync")
-    assert sync_res2.status_code == 200
-    assert sync_res2.json()["success"] is True
-    assert sync_res2.json()["processed_count"] == 0
+        mock_get_cooldown.assert_not_called()
+    assert sync_res2.json()["quota_exhausted"] is True
+
+    # Reset quota cooldown for network failure test
+    database.set_setting("yt_quota_exhausted_until", "")
+    database.set_setting("yt_quota_used_today", "0")
+    database.set_setting("safe_test_mode", "false")
 
     # 3. Network failure during reply (clear rate limit log from prior test)
     conn = database.get_connection()

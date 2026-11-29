@@ -6,7 +6,9 @@ import os
 import json
 import uuid
 import logging
-from typing import Dict, Any, List, Optional
+from datetime import datetime, timedelta
+from typing import Dict, Any, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 import requests
 
 import database
@@ -20,6 +22,15 @@ YOUTUBE_OAUTH_SCOPES = "https://www.googleapis.com/auth/youtube.force-ssl"
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
+
+DEFAULT_YT_DAILY_QUOTA = 10000
+DEFAULT_YT_REPLY_RESERVE = 1500
+MIN_YT_SYNC_INTERVAL_MINUTES = 5
+DEFAULT_YT_SYNC_INTERVAL_MINUTES = 15
+YT_COMMENT_THREADS_COST = 1
+YT_REPLY_INSERT_COST = 50
+_PT_TZ = ZoneInfo("America/Los_Angeles")
+_IST_TZ = ZoneInfo("Asia/Kolkata")
 
 
 class YouTubeService:
@@ -145,7 +156,7 @@ class YouTubeService:
             return "Google access token expired or invalid. Please reconnect YouTube."
         if code == 403:
             if first_reason in ("quotaExceeded", "dailyLimitExceeded"):
-                return "YouTube API quota limit reached. Please check Google Cloud quota limits."
+                return "YouTube API quota exhausted. Automatic sync temporarily paused until daily reset."
             if first_reason == "commentsDisabled":
                 return "Comments are disabled for this video."
             if first_reason in ("forbidden", "accessDenied", "insufficientPermissions"):
@@ -155,6 +166,149 @@ class YouTubeService:
             return f"Resource not found on YouTube: {msg}"
 
         return f"YouTube API error (code {code}{f', {first_reason}' if first_reason else ''}): {msg}"
+
+    @staticmethod
+    def is_quota_error(error_obj_or_msg: Any) -> bool:
+        """Return True if an API error dict or string indicates YouTube quota exhaustion."""
+        if isinstance(error_obj_or_msg, dict):
+            errors = error_obj_or_msg.get("errors", [])
+            for e in errors:
+                if isinstance(e, dict) and e.get("reason") in ("quotaExceeded", "dailyLimitExceeded"):
+                    return True
+            msg = str(error_obj_or_msg.get("message") or "").lower()
+            return "quota" in msg or "quotaexceeded" in msg or "dailylimitexceeded" in msg
+        msg = str(error_obj_or_msg or "").lower()
+        return "quotaexceeded" in msg or "dailylimitexceeded" in msg or "quota exhausted" in msg or "quota limit reached" in msg
+
+    @staticmethod
+    def _next_pt_midnight_ist(now: Optional[datetime] = None) -> datetime:
+        """Compute the next midnight America/Los_Angeles expressed in naive Asia/Kolkata time."""
+        base = now or datetime.now(_IST_TZ)
+        if base.tzinfo is None:
+            base = base.replace(tzinfo=_IST_TZ)
+        pt_now = base.astimezone(_PT_TZ)
+        pt_next_midnight = datetime(pt_now.year, pt_now.month, pt_now.day, 0, 0, 0, tzinfo=_PT_TZ) + timedelta(days=1)
+        return pt_next_midnight.astimezone(_IST_TZ).replace(tzinfo=None)
+
+    @classmethod
+    def _ensure_quota_date(cls, now: Optional[datetime] = None) -> str:
+        """Reset daily quota usage if the America/Los_Angeles quota day has rolled over."""
+        base = now or datetime.now(_IST_TZ)
+        if base.tzinfo is None:
+            base = base.replace(tzinfo=_IST_TZ)
+        pt_today = base.astimezone(_PT_TZ).strftime("%Y-%m-%d")
+        settings = database.get_settings()
+        stored_date = settings.get("yt_quota_date") or ""
+        if stored_date != pt_today:
+            database.set_setting("yt_quota_date", pt_today)
+            database.set_setting("yt_quota_used_today", "0")
+            database.set_setting("yt_quota_exhausted_until", "")
+            database.set_setting("yt_last_error", "")
+        return pt_today
+
+    @classmethod
+    def get_quota_status(cls, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Return comprehensive YouTube quota, sync schedule, and human-readable status."""
+        cls._ensure_quota_date(now=now)
+        settings = database.get_settings()
+        base = now or datetime.now(_IST_TZ)
+        if base.tzinfo is not None:
+            now_ist = base.astimezone(_IST_TZ).replace(tzinfo=None)
+        else:
+            now_ist = base
+
+        daily_limit = max(100, int(settings.get("yt_daily_quota_limit") or DEFAULT_YT_DAILY_QUOTA))
+        reserve = max(0, int(settings.get("yt_reply_quota_reserve") or DEFAULT_YT_REPLY_RESERVE))
+        used_today = max(0, int(settings.get("yt_quota_used_today") or 0))
+        remaining = max(0, daily_limit - used_today)
+        sync_interval = max(
+            MIN_YT_SYNC_INTERVAL_MINUTES,
+            int(settings.get("yt_sync_interval_minutes") or DEFAULT_YT_SYNC_INTERVAL_MINUTES),
+        )
+        sync_enabled = settings.get("yt_comment_sync_enabled", "true") == "true"
+        reply_enabled = settings.get("yt_auto_reply_enabled", "false") == "true"
+
+        exhausted_until_str = (settings.get("yt_quota_exhausted_until") or "").strip()
+        quota_exhausted = False
+        if exhausted_until_str:
+            try:
+                ex_dt = datetime.fromisoformat(exhausted_until_str)
+                if now_ist < ex_dt:
+                    quota_exhausted = True
+                else:
+                    database.set_setting("yt_quota_exhausted_until", "")
+                    exhausted_until_str = ""
+            except Exception:
+                pass
+        if remaining <= 0:
+            quota_exhausted = True
+            if not exhausted_until_str:
+                exhausted_until_str = cls._next_pt_midnight_ist(now).strftime("%Y-%m-%dT%H:%M:%S")
+
+        last_sync = settings.get("yt_last_sync_at") or None
+        last_ok = settings.get("yt_last_successful_sync_at") or None
+        next_sync = settings.get("yt_next_sync_at") or None
+        manual_replies_available = (not quota_exhausted) and (remaining >= YT_REPLY_INSERT_COST)
+
+        if quota_exhausted:
+            status_message = (
+                f"YouTube API quota exhausted. Automatic sync temporarily paused. "
+                f"Expected recovery: {exhausted_until_str} (Asia/Kolkata). Manual replies unavailable until reset."
+            )
+        elif not sync_enabled:
+            status_message = "YouTube comment sync is paused by user setting. Existing comments and pending replies are preserved."
+        else:
+            status_message = f"YouTube API quota healthy ({used_today}/{daily_limit} units used today)."
+
+        return {
+            "quota_exhausted": quota_exhausted,
+            "quota_used_today": used_today,
+            "daily_quota_limit": daily_limit,
+            "reply_quota_reserve": reserve,
+            "remaining_quota": remaining,
+            "sync_budget_remaining": max(0, remaining - reserve),
+            "sync_enabled": sync_enabled,
+            "reply_enabled": reply_enabled,
+            "sync_interval_minutes": sync_interval,
+            "last_sync_at": last_sync,
+            "last_successful_sync_at": last_ok,
+            "next_scheduled_sync_at": next_sync,
+            "expected_recovery_at": exhausted_until_str or None,
+            "manual_replies_available": manual_replies_available,
+            "last_error": settings.get("yt_last_error") or None,
+            "status_message": status_message,
+        }
+
+    @classmethod
+    def record_quota_usage(cls, units: int, now: Optional[datetime] = None) -> int:
+        """Increment daily YouTube API quota usage counter."""
+        cls._ensure_quota_date(now=now)
+        settings = database.get_settings()
+        current = max(0, int(settings.get("yt_quota_used_today") or 0))
+        updated = current + max(0, int(units))
+        database.set_setting("yt_quota_used_today", str(updated))
+        return updated
+
+    @classmethod
+    def mark_quota_exhausted(cls, now: Optional[datetime] = None) -> str:
+        """Enter automatic cooldown until next PT midnight when quotaExceeded is hit."""
+        cls._ensure_quota_date(now=now)
+        recovery_iso = cls._next_pt_midnight_ist(now).strftime("%Y-%m-%dT%H:%M:%S")
+        database.set_setting("yt_quota_exhausted_until", recovery_iso)
+        database.set_setting("yt_next_sync_at", recovery_iso)
+        database.set_setting(
+            "yt_last_error",
+            f"YouTube API quota exhausted. Automatic sync paused until {recovery_iso} (Asia/Kolkata).",
+        )
+        return recovery_iso
+
+    @classmethod
+    def can_send_youtube_reply(cls, now: Optional[datetime] = None) -> Tuple[bool, Optional[str]]:
+        """Check whether YouTube quota allows sending a 50-unit comments.insert reply."""
+        qs = cls.get_quota_status(now=now)
+        if qs["quota_exhausted"] or qs["remaining_quota"] < YT_REPLY_INSERT_COST:
+            return False, qs["status_message"]
+        return True, None
 
     @staticmethod
     def get_channel_details(access_token: str) -> Dict[str, Any]:
@@ -359,98 +513,102 @@ class YouTubeService:
         cls,
         channel_id: str,
         access_token: str,
-        limit: int = 20,
+        limit: int = 50,
         uploads_playlist_id: Optional[str] = None,
+        max_pages: int = 3,
+        known_comment_ids: Optional[set] = None,
+        since_published_at: Optional[str] = None,
+        now: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
-        """Retrieves comments from the channel's recent videos using YouTube commentThreads.list."""
+        """Retrieves channel comments efficiently via channel-level commentThreads.list with pagination and incremental cutoff."""
         headers = {"Authorization": f"Bearer {access_token}"}
         all_comments: List[Dict[str, Any]] = []
+        seen_ids = set(known_comment_ids or ())
+        if not known_comment_ids:
+            try:
+                conn = database.get_connection()
+                rows = conn.execute(
+                    "SELECT comment_id FROM activities WHERE platform = 'youtube' AND status != 'skipped_rate_limit'"
+                ).fetchall()
+                conn.close()
+                seen_ids.update(r["comment_id"] for r in rows if r["comment_id"])
+            except Exception:
+                pass
 
-        try:
-            videos = cls.fetch_recent_videos(
-                channel_id=channel_id,
-                access_token=access_token,
-                limit=20,
-                uploads_playlist_id=uploads_playlist_id,
-            )
-        except Exception as e:
-            logger.warning(f"Could not fetch channel videos, falling back to allThreadsRelatedToChannelId: {e}")
-            videos = []
+        ct_url = f"{YOUTUBE_API_BASE}/commentThreads"
+        page_token: Optional[str] = None
+        cached_vids = set()
 
-        if videos:
-            for video in videos:
-                vid = video["video_id"]
-                try:
-                    database.upsert_social_post(
-                        platform="youtube",
-                        account_id=channel_id,
-                        post_id=vid,
-                        caption=video.get("title") or "",
-                        thumbnail_url=f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
-                        permalink=f"https://www.youtube.com/watch?v={vid}",
-                        media_type="VIDEO",
-                    )
-                except Exception:
-                    pass
-                ct_url = f"{YOUTUBE_API_BASE}/commentThreads"
-                ct_params = {
-                    "part": "snippet",
-                    "videoId": vid,
-                    "maxResults": limit,
-                    "textFormat": "plainText",
-                }
-                res = requests.get(ct_url, headers=headers, params=ct_params, timeout=10)
-                data = res.json()
-                if "error" in data:
-                    err = data["error"]
-                    err_msg = cls._format_api_error(err)
-                    # If comments are disabled on a specific video, skip it gracefully
-                    if "disabled" in err_msg.lower():
-                        logger.info(f"Skipping video {vid}: comments disabled.")
-                        continue
-                    raise RuntimeError(err_msg)
-
-                for item in data.get("items", []):
-                    top = item.get("snippet", {}).get("topLevelComment", {})
-                    top_snip = top.get("snippet", {})
-                    all_comments.append({
-                        "id": top.get("id") or item.get("id"),
-                        "comment_id": top.get("id") or item.get("id"),
-                        "post_id": vid,
-                        "video_id": vid,
-                        "author_name": top_snip.get("authorDisplayName", "YouTube User"),
-                        "author_channel_id": (top_snip.get("authorChannelId") or {}).get("value", ""),
-                        "text": top_snip.get("textOriginal") or top_snip.get("textDisplay", ""),
-                        "published_at": top_snip.get("publishedAt", ""),
-                    })
-        else:
-            # Fallback direct channel comment query
-            ct_url = f"{YOUTUBE_API_BASE}/commentThreads"
-            ct_params = {
+        for _ in range(max(1, int(max_pages))):
+            ct_params: Dict[str, Any] = {
                 "part": "snippet",
                 "allThreadsRelatedToChannelId": channel_id,
-                "maxResults": limit,
+                "order": "time",
+                "maxResults": min(100, max(1, int(limit))),
                 "textFormat": "plainText",
             }
+            if page_token:
+                ct_params["pageToken"] = page_token
+
             res = requests.get(ct_url, headers=headers, params=ct_params, timeout=10)
+            cls.record_quota_usage(YT_COMMENT_THREADS_COST, now=now)
             data = res.json()
             if "error" in data:
-                raise RuntimeError(cls._format_api_error(data["error"]))
+                err_obj = data["error"]
+                if cls.is_quota_error(err_obj):
+                    cls.mark_quota_exhausted(now=now)
+                raise RuntimeError(cls._format_api_error(err_obj))
 
-            for item in data.get("items", []):
+            items = data.get("items", [])
+            if not items:
+                break
+
+            page_new_count = 0
+            hit_cutoff = False
+            for item in items:
                 top = item.get("snippet", {}).get("topLevelComment", {})
                 top_snip = top.get("snippet", {})
-                vid = item.get("snippet", {}).get("videoId", "")
+                cid = top.get("id") or item.get("id")
+                vid = item.get("snippet", {}).get("videoId") or top_snip.get("videoId", "")
+                pub_at = top_snip.get("publishedAt", "")
+
+                if vid and vid not in cached_vids:
+                    cached_vids.add(vid)
+                    try:
+                        database.upsert_social_post(
+                            platform="youtube",
+                            account_id=channel_id,
+                            post_id=vid,
+                            caption="",
+                            thumbnail_url=f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                            permalink=f"https://www.youtube.com/watch?v={vid}",
+                            media_type="VIDEO",
+                        )
+                    except Exception:
+                        pass
+
+                if since_published_at and pub_at and pub_at <= since_published_at:
+                    hit_cutoff = True
+                    continue
+                if cid in seen_ids:
+                    continue
+
+                seen_ids.add(cid)
+                page_new_count += 1
                 all_comments.append({
-                    "id": top.get("id") or item.get("id"),
-                    "comment_id": top.get("id") or item.get("id"),
+                    "id": cid,
+                    "comment_id": cid,
                     "post_id": vid,
                     "video_id": vid,
                     "author_name": top_snip.get("authorDisplayName", "YouTube User"),
                     "author_channel_id": (top_snip.get("authorChannelId") or {}).get("value", ""),
                     "text": top_snip.get("textOriginal") or top_snip.get("textDisplay", ""),
-                    "published_at": top_snip.get("publishedAt", ""),
+                    "published_at": pub_at,
                 })
+
+            page_token = data.get("nextPageToken")
+            if not page_token or hit_cutoff or page_new_count == 0:
+                break
 
         return all_comments
 
@@ -551,32 +709,44 @@ class YouTubeService:
                     # Safe Testing Mode: record test_prepared, do NOT call live reply API
                     final_status = "test_prepared"
                 else:
-                    allowed, rl_reason = database.check_and_reserve_rate_limit(
-                        "youtube", channel_id, comment_id, author_name, template_id
-                    )
-                    if not allowed:
-                        final_status = "skipped_rate_limit"
-                        reason = rl_reason
-                    elif access_token:
-                        try:
-                            api_res = YouTubeService.send_reply(comment_id, reply_text, access_token)
-                            if "id" in api_res:
-                                final_status = "replied"
-                            else:
-                                database.release_rate_limit_reservation(comment_id)
-                                err_obj = api_res.get("error")
-                                api_error = YouTubeService._format_api_error(err_obj) if isinstance(err_obj, dict) else "Reply rejected by YouTube API."
-                                logger.error(f"YouTube reply failed for {comment_id}: {api_error}")
-                                final_status = "failed"
-                        except Exception as e:
-                            database.release_rate_limit_reservation(comment_id)
-                            api_error = str(e)
-                            logger.error(f"Error publishing reply to YouTube: {e}")
-                            final_status = "failed"
+                    quota_ok, quota_msg = YouTubeService.can_send_youtube_reply()
+                    if not quota_ok:
+                        final_status = "quota_blocked"
+                        reason = "youtube_quota_exhausted"
+                        api_error = quota_msg
                     else:
-                        database.release_rate_limit_reservation(comment_id)
-                        final_status = "review_required"
-                        reason = "missing_access_token"
+                        allowed, rl_reason = database.check_and_reserve_rate_limit(
+                            "youtube", channel_id, comment_id, author_name, template_id
+                        )
+                        if not allowed:
+                            final_status = "skipped_rate_limit"
+                            reason = rl_reason
+                        elif access_token:
+                            try:
+                                YouTubeService.record_quota_usage(YT_REPLY_INSERT_COST)
+                                api_res = YouTubeService.send_reply(comment_id, reply_text, access_token)
+                                if "id" in api_res:
+                                    final_status = "replied"
+                                else:
+                                    database.release_rate_limit_reservation(comment_id)
+                                    err_obj = api_res.get("error")
+                                    api_error = YouTubeService._format_api_error(err_obj) if isinstance(err_obj, dict) else "Reply rejected by YouTube API."
+                                    logger.error(f"YouTube reply failed for {comment_id}: {api_error}")
+                                    if YouTubeService.is_quota_error(err_obj):
+                                        YouTubeService.mark_quota_exhausted()
+                                        final_status = "quota_blocked"
+                                        reason = "youtube_quota_exhausted"
+                                    else:
+                                        final_status = "failed"
+                            except Exception as e:
+                                database.release_rate_limit_reservation(comment_id)
+                                api_error = str(e)
+                                logger.error(f"Error publishing reply to YouTube: {e}")
+                                final_status = "failed"
+                        else:
+                            database.release_rate_limit_reservation(comment_id)
+                            final_status = "review_required"
+                            reason = "missing_access_token"
 
         c.execute("""
             INSERT OR REPLACE INTO activities (
@@ -590,7 +760,7 @@ class YouTubeService:
         conn.commit()
         conn.close()
 
-        if final_status == "review_required" and platform_cfg["manual_queue_enabled"]:
+        if final_status in ("review_required", "quota_blocked") and platform_cfg["manual_queue_enabled"]:
             database.enqueue_approval_item(
                 platform="youtube",
                 account_id=channel_id,
@@ -617,8 +787,45 @@ class YouTubeService:
         return result
 
     @classmethod
-    def sync_youtube_comments(cls) -> Dict[str, Any]:
-        """Runs synchronization for connected YouTube channel comments."""
+    def sync_youtube_comments(cls, force: bool = True, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Runs quota-aware synchronization for connected YouTube channel comments."""
+        base = now or datetime.now(_IST_TZ)
+        if base.tzinfo is not None:
+            now_ist = base.astimezone(_IST_TZ).replace(tzinfo=None)
+        else:
+            now_ist = base
+        now_iso = now_ist.strftime("%Y-%m-%dT%H:%M:%S")
+
+        qs = cls.get_quota_status(now=now)
+        if not qs["sync_enabled"]:
+            return {
+                "success": True,
+                "skipped": True,
+                "reason": "sync_disabled",
+                "quota_status": qs,
+            }
+
+        if qs["quota_exhausted"] or qs["sync_budget_remaining"] < YT_COMMENT_THREADS_COST:
+            return {
+                "success": False,
+                "quota_exhausted": True,
+                "error": qs["status_message"],
+                "quota_status": qs,
+            }
+
+        if not force and qs["next_scheduled_sync_at"]:
+            try:
+                next_dt = datetime.fromisoformat(qs["next_scheduled_sync_at"])
+                if now_ist < next_dt:
+                    return {
+                        "success": True,
+                        "skipped": True,
+                        "reason": "interval_not_due",
+                        "next_scheduled_sync_at": qs["next_scheduled_sync_at"],
+                    }
+            except Exception:
+                pass
+
         account = cls.get_connected_account()
         if not account:
             return {"success": False, "error": "No active YouTube channel connected"}
@@ -631,12 +838,14 @@ class YouTubeService:
 
         access_token = token_data["access_token"]
         uploads_playlist_id = token_data.get("uploads_playlist_id")
+        database.set_setting("yt_last_sync_at", now_iso)
 
         try:
             comments = cls.fetch_recent_comments(
                 channel_id=channel_id,
                 access_token=access_token,
                 uploads_playlist_id=uploads_playlist_id,
+                now=now,
             )
         except Exception as e:
             err_str = str(e)
@@ -655,11 +864,30 @@ class YouTubeService:
                         )
                         access_token = new_token
                     except Exception as e2:
-                        return {"success": False, "error": str(e2)}
+                        err2 = str(e2)
+                        if cls.is_quota_error(err2):
+                            cls.mark_quota_exhausted(now=now)
+                            return {"success": False, "quota_exhausted": True, "error": err2}
+                        return {"success": False, "error": err2}
                 else:
                     return {"success": False, "error": f"Token expired and refresh failed: {refresh_res.get('error', {}).get('message', 'Unknown error')}"}
+            elif cls.is_quota_error(err_str):
+                cls.mark_quota_exhausted(now=now)
+                return {
+                    "success": False,
+                    "quota_exhausted": True,
+                    "error": cls.get_quota_status(now=now)["status_message"],
+                }
             else:
-                return {"success": False, "error": err_str}
+                # Exponential backoff for transient failures
+                settings = database.get_settings()
+                prev_bo = int(settings.get("yt_sync_backoff_seconds") or 0)
+                new_bo = min(3600, max(60, prev_bo * 2 if prev_bo > 0 else 60))
+                next_retry_iso = (now_ist + timedelta(seconds=new_bo)).strftime("%Y-%m-%dT%H:%M:%S")
+                database.set_setting("yt_sync_backoff_seconds", str(new_bo))
+                database.set_setting("yt_next_sync_at", next_retry_iso)
+                database.set_setting("yt_last_error", err_str)
+                return {"success": False, "error": err_str, "next_scheduled_sync_at": next_retry_iso}
 
         results = []
         for comment in comments:
@@ -671,4 +899,16 @@ class YouTubeService:
             )
             results.append(res)
 
-        return {"success": True, "processed_count": len(results), "details": results}
+        next_sync_iso = (now_ist + timedelta(minutes=qs["sync_interval_minutes"])).strftime("%Y-%m-%dT%H:%M:%S")
+        database.set_setting("yt_last_successful_sync_at", now_iso)
+        database.set_setting("yt_next_sync_at", next_sync_iso)
+        database.set_setting("yt_sync_backoff_seconds", "0")
+        database.set_setting("yt_last_error", "")
+
+        return {
+            "success": True,
+            "processed_count": len(results),
+            "details": results,
+            "next_scheduled_sync_at": next_sync_iso,
+            "quota_status": cls.get_quota_status(now=now),
+        }

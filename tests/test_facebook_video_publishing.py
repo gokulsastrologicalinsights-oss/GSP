@@ -12,7 +12,10 @@ from facebook_service import FacebookService
 def isolated_fb_db(tmp_path, monkeypatch):
     db_file = tmp_path / "test_fb_pub.db"
     monkeypatch.setenv("GSP_DB_PATH", str(db_file))
+    monkeypatch.setenv("GSP_MEDIA_STORAGE_ROOT", str(tmp_path))
     database.init_db()
+    for ak in ("facebook:page1", "facebook:page_123"):
+        scheduler_service.save_posting_schedule_settings(ak, publishing_approval_mode="AUTOMATIC")
     return tmp_path
 
 

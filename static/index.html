@@ -897,6 +897,17 @@
                 <button type="button" id="goal-increase-btn" class="btn btn-secondary goal-step-btn" title="Increase weekly goal">+</button>
               </div>
             </div>
+
+            <div class="buffer-control-group">
+              <label for="schedule-approval-mode-select">Publishing Approval Mode</label>
+              <select id="schedule-approval-mode-select" class="form-control">
+                <option value="MANUAL_APPROVAL">Manual Approval Required</option>
+                <option value="AUTOMATIC">Automatic Publishing</option>
+              </select>
+              <small id="schedule-approval-mode-hint" style="font-size:0.74rem;opacity:0.78;max-width:260px;line-height:1.3;">
+                MANUAL_APPROVAL requires explicit approval before any post is published.
+              </small>
+            </div>
           </div>
 
           <!-- 7-Column Weekly Grid -->
@@ -977,6 +988,40 @@
                 <button type="button" id="pub-channel-settings-btn" class="btn btn-secondary btn-sm" title="Channel Posting Slots &amp; Settings">⚙ Settings</button>
                 <button type="button" id="refresh-scheduled-posts-btn" class="btn btn-secondary btn-sm">↻ Refresh</button>
               </div>
+            </div>
+
+            <!-- Scheduler Dashboard Summary Strip (Phase 5) -->
+            <div id="scheduler-dashboard-strip" class="sd-dashboard-strip" aria-label="Scheduler Dashboard">
+              <div class="sd-metrics-row">
+                <div class="sd-metric-card">
+                  <span class="sd-metric-label">Today's Scheduled</span>
+                  <strong class="sd-metric-value" id="sd-today-count">0</strong>
+                </div>
+                <div class="sd-metric-card">
+                  <span class="sd-metric-label">Pending Queue</span>
+                  <strong class="sd-metric-value" id="sd-pending-count">0</strong>
+                </div>
+                <div class="sd-metric-card">
+                  <span class="sd-metric-label">Published</span>
+                  <strong class="sd-metric-value" id="sd-published-count">0</strong>
+                </div>
+                <div class="sd-metric-card">
+                  <span class="sd-metric-label">Failed / Retry</span>
+                  <strong class="sd-metric-value" id="sd-failed-count">0</strong>
+                </div>
+                <div class="sd-metric-card sd-metric-wide">
+                  <span class="sd-metric-label">Next Scheduled</span>
+                  <strong class="sd-metric-value sd-next-time" id="sd-next-time">None</strong>
+                </div>
+                <div class="sd-metric-card sd-state-card">
+                  <span class="sd-metric-label">Scheduler Engine</span>
+                  <div class="sd-state-actions">
+                    <span id="sd-state-badge" class="sd-state-badge sd-state-active">ACTIVE</span>
+                    <button type="button" id="sd-toggle-pause-btn" class="btn btn-secondary btn-xs">Pause</button>
+                  </div>
+                </div>
+              </div>
+              <div id="sd-platform-pills" class="sd-platform-pills"></div>
             </div>
 
             <!-- Horizontal Publishing Tabs + View Mode Controls -->

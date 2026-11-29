@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import re
 import uuid
+from calendar import monthrange
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -179,8 +181,9 @@ class FacebookPageAdapter(PlatformAdapter):
         if safe_mode or database.get_settings().get("safe_test_mode", "true").lower() == "true":
             return super().publish(post, safe_mode=True)
 
-        media_path = post.get("media_path") or ""
-        if not media_path or not os.path.isfile(media_path) or not os.access(media_path, os.R_OK):
+        import temp_media_service
+        media_path = temp_media_service.resolve_media_path(post.get("media_path") or "") or ""
+        if not media_path:
             return {
                 "success": False,
                 "status": "failed",
@@ -331,8 +334,9 @@ class InstagramProfessionalAdapter(PlatformAdapter):
         if safe_mode or database.get_settings().get("safe_test_mode", "true").lower() == "true":
             return super().publish(post, safe_mode=True)
 
-        media_path = post.get("media_path") or ""
-        if not media_path or not os.path.isfile(media_path) or not os.access(media_path, os.R_OK):
+        import temp_media_service
+        media_path = temp_media_service.resolve_media_path(post.get("media_path") or "") or ""
+        if not media_path:
             return {
                 "success": False,
                 "status": "failed",
@@ -566,8 +570,9 @@ class YouTubeChannelAdapter(PlatformAdapter):
         if safe_mode or database.get_settings().get("safe_test_mode", "true").lower() == "true":
             return super().publish(post, safe_mode=True)
 
-        media_path = post.get("media_path") or ""
-        if not media_path or not os.path.isfile(media_path) or not os.access(media_path, os.R_OK):
+        import temp_media_service
+        media_path = temp_media_service.resolve_media_path(post.get("media_path") or "") or ""
+        if not media_path:
             return {
                 "success": False,
                 "status": "failed",
@@ -1023,6 +1028,10 @@ def analyze_batch_items(items: List[Dict[str, Any]]) -> Dict[str, Any]:
 DEFAULT_TIMEZONE = "Asia/Kolkata"
 DEFAULT_WEEKLY_GOAL = 14
 DEFAULT_ENABLED_DAYS = [0, 1, 2, 3, 4, 5, 6]
+DEFAULT_MIN_INTERVAL_MINUTES = 0
+DEFAULT_DAILY_LIMIT = 24
+DEFAULT_PUBLISHING_APPROVAL_MODE = "MANUAL_APPROVAL"
+VALID_PUBLISHING_APPROVAL_MODES = ("MANUAL_APPROVAL", "AUTOMATIC")
 
 
 def _safe_zoneinfo(tz_name: Optional[str]) -> ZoneInfo:
@@ -1034,31 +1043,76 @@ def _safe_zoneinfo(tz_name: Optional[str]) -> ZoneInfo:
 
 def get_posting_schedule_settings(account_key: str = "facebook:default") -> Dict[str, Any]:
     conn = database.get_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT account_key, timezone, weekly_goal, enabled_days FROM posting_schedule_settings WHERE account_key = ?",
-        (account_key,),
-    )
-    row = cursor.fetchone()
-    conn.close()
+    row = None
+    try:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """
+                SELECT account_key, timezone, weekly_goal, enabled_days,
+                       min_interval_minutes, daily_limit, is_paused, best_times_json,
+                       publishing_approval_mode
+                FROM posting_schedule_settings
+                WHERE account_key = ?
+                """,
+                (account_key,),
+            )
+            row = cursor.fetchone()
+        except Exception:
+            try:
+                cursor.execute(
+                    "SELECT account_key, timezone, weekly_goal, enabled_days FROM posting_schedule_settings WHERE account_key = ?",
+                    (account_key,),
+                )
+                row = cursor.fetchone()
+            except Exception:
+                row = None
+    finally:
+        conn.close()
     if not row:
         return {
             "account_key": account_key,
             "timezone": DEFAULT_TIMEZONE,
             "weekly_goal": DEFAULT_WEEKLY_GOAL,
             "enabled_days": list(DEFAULT_ENABLED_DAYS),
+            "min_interval_minutes": DEFAULT_MIN_INTERVAL_MINUTES,
+            "daily_limit": DEFAULT_DAILY_LIMIT,
+            "is_paused": False,
+            "best_times": [],
+            "publishing_approval_mode": DEFAULT_PUBLISHING_APPROVAL_MODE,
         }
+    row_keys = set(row.keys()) if hasattr(row, "keys") else set()
     try:
         enabled = json.loads(row["enabled_days"])
         enabled = sorted({int(d) for d in enabled if 0 <= int(d) <= 6})
     except Exception:
         enabled = list(DEFAULT_ENABLED_DAYS)
+    try:
+        best_times = json.loads(row["best_times_json"]) if "best_times_json" in row_keys and row["best_times_json"] else []
+        if not isinstance(best_times, list):
+            best_times = []
+    except Exception:
+        best_times = []
+    pub_mode = (row["publishing_approval_mode"] if "publishing_approval_mode" in row_keys else DEFAULT_PUBLISHING_APPROVAL_MODE) or DEFAULT_PUBLISHING_APPROVAL_MODE
+    pub_mode = str(pub_mode).strip().upper()
+    if pub_mode not in VALID_PUBLISHING_APPROVAL_MODES:
+        pub_mode = DEFAULT_PUBLISHING_APPROVAL_MODE
     return {
         "account_key": row["account_key"],
         "timezone": row["timezone"] or DEFAULT_TIMEZONE,
         "weekly_goal": int(row["weekly_goal"]) if row["weekly_goal"] is not None else DEFAULT_WEEKLY_GOAL,
         "enabled_days": enabled,
+        "min_interval_minutes": int(row["min_interval_minutes"]) if "min_interval_minutes" in row_keys and row["min_interval_minutes"] is not None else DEFAULT_MIN_INTERVAL_MINUTES,
+        "daily_limit": int(row["daily_limit"]) if "daily_limit" in row_keys and row["daily_limit"] is not None else DEFAULT_DAILY_LIMIT,
+        "is_paused": bool(row["is_paused"]) if "is_paused" in row_keys else False,
+        "best_times": [str(t).strip() for t in best_times if str(t).strip()],
+        "publishing_approval_mode": pub_mode,
     }
+
+
+def get_account_publishing_approval_mode(account_key: str) -> str:
+    """Return the account-level post publishing approval policy ('MANUAL_APPROVAL' or 'AUTOMATIC')."""
+    return get_posting_schedule_settings(account_key).get("publishing_approval_mode", DEFAULT_PUBLISHING_APPROVAL_MODE)
 
 
 def save_posting_schedule_settings(
@@ -1066,6 +1120,11 @@ def save_posting_schedule_settings(
     timezone: Optional[str] = None,
     weekly_goal: Optional[int] = None,
     enabled_days: Optional[List[int]] = None,
+    min_interval_minutes: Optional[int] = None,
+    daily_limit: Optional[int] = None,
+    is_paused: Optional[bool] = None,
+    best_times: Optional[List[str]] = None,
+    publishing_approval_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     current = get_posting_schedule_settings(account_key)
     new_tz = current["timezone"]
@@ -1079,20 +1138,64 @@ def save_posting_schedule_settings(
     new_days = current["enabled_days"]
     if enabled_days is not None:
         new_days = sorted({int(d) for d in enabled_days if 0 <= int(d) <= 6})
+    new_interval = current["min_interval_minutes"]
+    if min_interval_minutes is not None:
+        new_interval = max(0, min(1440, int(min_interval_minutes)))
+    new_daily = current["daily_limit"]
+    if daily_limit is not None:
+        new_daily = max(1, min(100, int(daily_limit)))
+    new_paused = current["is_paused"]
+    if is_paused is not None:
+        new_paused = bool(is_paused)
+    new_best_times = current["best_times"]
+    if best_times is not None:
+        valid_times = []
+        for t in best_times:
+            t_str = str(t).strip()
+            if re.match(r"^\d{2}:\d{2}$", t_str):
+                hh, mm = map(int, t_str.split(":"))
+                if 0 <= hh <= 23 and 0 <= mm <= 59 and t_str not in valid_times:
+                    valid_times.append(t_str)
+        new_best_times = sorted(valid_times)
+    new_pub_mode = current["publishing_approval_mode"]
+    if publishing_approval_mode is not None:
+        cand_mode = str(publishing_approval_mode).strip().upper()
+        if cand_mode not in VALID_PUBLISHING_APPROVAL_MODES:
+            raise ValueError(f"publishing_approval_mode must be one of {VALID_PUBLISHING_APPROVAL_MODES}")
+        new_pub_mode = cand_mode
 
     conn = database.get_connection()
     cursor = conn.cursor()
     cursor.execute(
         """
-        INSERT INTO posting_schedule_settings (account_key, timezone, weekly_goal, enabled_days, updated_at)
-        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        INSERT INTO posting_schedule_settings (
+            account_key, timezone, weekly_goal, enabled_days,
+            min_interval_minutes, daily_limit, is_paused, best_times_json,
+            publishing_approval_mode, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(account_key) DO UPDATE SET
             timezone = excluded.timezone,
             weekly_goal = excluded.weekly_goal,
             enabled_days = excluded.enabled_days,
+            min_interval_minutes = excluded.min_interval_minutes,
+            daily_limit = excluded.daily_limit,
+            is_paused = excluded.is_paused,
+            best_times_json = excluded.best_times_json,
+            publishing_approval_mode = excluded.publishing_approval_mode,
             updated_at = CURRENT_TIMESTAMP
         """,
-        (account_key, new_tz, new_goal, json.dumps(new_days)),
+        (
+            account_key,
+            new_tz,
+            new_goal,
+            json.dumps(new_days),
+            new_interval,
+            new_daily,
+            1 if new_paused else 0,
+            json.dumps(new_best_times),
+            new_pub_mode,
+        ),
     )
     conn.commit()
     conn.close()
@@ -1402,13 +1505,15 @@ def schedule_multichannel_batch(
             )
             if cursor.fetchone():
                 continue
+            acc_approval = get_account_publishing_approval_mode(acc["account_key"])
+            init_status = "pending_approval" if acc_approval == "MANUAL_APPROVAL" else "scheduled"
             cursor.execute(
                 """
                 INSERT INTO scheduled_posts (
                     batch_id, video_id, account_key, platform, zodiac_index, zodiac_tamil, zodiac_english,
                     category, original_filename, media_path, thumbnail_path,
                     caption, hashtags, scheduled_at, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     final_batch_id,
@@ -1425,6 +1530,7 @@ def schedule_multichannel_batch(
                     caption,
                     hashtags,
                     scheduled_at,
+                    init_status,
                 ),
             )
             post_id = cursor.lastrowid
@@ -1497,6 +1603,9 @@ def schedule_batch(
     cursor = conn.cursor()
     created_posts: List[Dict[str, Any]] = []
 
+    acc_approval = get_account_publishing_approval_mode(account_key)
+    init_status = "pending_approval" if acc_approval == "MANUAL_APPROVAL" else "scheduled"
+
     for item, scheduled_at in zip(sorted_items, slot_times):
         z_idx = int(item["zodiac_index"])
         sign = ZODIAC_BY_INDEX[z_idx]
@@ -1510,7 +1619,7 @@ def schedule_batch(
                 batch_id, account_key, platform, zodiac_index, zodiac_tamil, zodiac_english,
                 category, original_filename, media_path, thumbnail_path,
                 caption, hashtags, scheduled_at, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 final_batch_id,
@@ -1526,6 +1635,7 @@ def schedule_batch(
                 caption,
                 hashtags,
                 scheduled_at,
+                init_status,
             ),
         )
         post_id = cursor.lastrowid
@@ -1738,13 +1848,19 @@ def retry_scheduled_post(post_id: int) -> Tuple[Optional[Dict[str, Any]], Option
     if post["status"] in ("published", "published_safe_mode", "cancelled"):
         conn.close()
         return None, f"Cannot retry post in status '{post['status']}'"
+    acc_approval = get_account_publishing_approval_mode(post["account_key"])
+    next_status = (
+        "pending_approval"
+        if acc_approval == "MANUAL_APPROVAL" and not int(post["manual_approved"] or 0)
+        else "scheduled"
+    )
     cursor.execute(
         """
         UPDATE scheduled_posts
-        SET status = 'scheduled', next_retry_at = NULL, error_message = NULL, error_category = NULL, updated_at = CURRENT_TIMESTAMP
+        SET status = ?, next_retry_at = NULL, error_message = NULL, error_category = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
         """,
-        (post_id,),
+        (next_status, post_id),
     )
     conn.commit()
     cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
@@ -1754,28 +1870,125 @@ def retry_scheduled_post(post_id: int) -> Tuple[Optional[Dict[str, Any]], Option
 
 
 def run_pending_scheduled_posts(now: Optional[datetime] = None) -> Dict[str, Any]:
-    """Execute due scheduled and retry_waiting posts with atomic claim and controlled retry policy."""
-    current_dt = now or datetime.now()
-    now_iso = current_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    """Execute due scheduled and retry_waiting posts with atomic claim, safety checks, limits, and controlled retry policy."""
     settings = database.get_settings()
-    safe_mode = settings.get("safe_test_mode", "true").lower() == "true"
+    safe_mode = str(settings.get("safe_test_mode", "true")).lower() == "true"
+    global_kill = str(settings.get("global_kill_switch", "false")).lower() == "true"
+    global_paused = str(settings.get("scheduler_paused", "false")).lower() == "true"
+
+    default_tz = _safe_zoneinfo(DEFAULT_TIMEZONE)
+    current_dt = now or datetime.now(default_tz)
+    if current_dt.tzinfo is not None:
+        current_dt = current_dt.astimezone(default_tz).replace(tzinfo=None)
+    now_iso = current_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    today_str = current_dt.strftime("%Y-%m-%d")
+
+    if global_kill:
+        return {
+            "processed": 0,
+            "blocked_by_kill_switch": True,
+            "paused": global_paused,
+            "safe_mode": safe_mode,
+            "checked_at": now_iso,
+        }
+
+    if global_paused:
+        return {
+            "processed": 0,
+            "blocked_by_kill_switch": False,
+            "paused": True,
+            "safe_mode": safe_mode,
+            "checked_at": now_iso,
+        }
 
     conn = database.get_connection()
     cursor = conn.cursor()
     cursor.execute(
         """
-        SELECT id FROM scheduled_posts
+        SELECT id, account_key, scheduling_mode, manual_approved FROM scheduled_posts
         WHERE (status = 'scheduled' AND scheduled_at <= ?)
            OR (status = 'retry_waiting' AND (next_retry_at IS NULL OR next_retry_at <= ?))
-        ORDER BY scheduled_at ASC
+        ORDER BY priority DESC, queue_order ASC, scheduled_at ASC, id ASC
         """,
         (now_iso, now_iso),
     )
-    due_ids = [row["id"] for row in cursor.fetchall()]
+    due_rows = [dict(row) for row in cursor.fetchall()]
     conn.close()
 
     processed = 0
-    for post_id in due_ids:
+    skipped_paused = 0
+    skipped_limits = 0
+    skipped_approval = 0
+    account_settings_cache: Dict[str, Dict[str, Any]] = {}
+
+    for due in due_rows:
+        post_id = due["id"]
+        acc_key = due["account_key"]
+        if acc_key not in account_settings_cache:
+            account_settings_cache[acc_key] = get_posting_schedule_settings(acc_key)
+        acc_cfg = account_settings_cache[acc_key]
+
+        if acc_cfg.get("publishing_approval_mode") == "MANUAL_APPROVAL" and not int(due.get("manual_approved") or 0):
+            conn_ap = database.get_connection()
+            conn_ap.execute(
+                "UPDATE scheduled_posts SET status = 'pending_approval', error_message = 'Account requires manual approval before publishing', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (post_id,),
+            )
+            conn_ap.commit()
+            conn_ap.close()
+            skipped_approval += 1
+            continue
+
+        if acc_cfg.get("is_paused"):
+            skipped_paused += 1
+            continue
+
+        # Enforce daily_limit and min_interval_minutes per account_key
+        conn_chk = database.get_connection()
+        cur_chk = conn_chk.cursor()
+        daily_limit = int(acc_cfg.get("daily_limit") or DEFAULT_DAILY_LIMIT)
+        cur_chk.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM scheduled_posts
+            WHERE account_key = ?
+              AND status IN ('published', 'published_safe_mode')
+              AND substr(COALESCE(published_at, ''), 1, 10) = ?
+            """,
+            (acc_key, today_str),
+        )
+        published_today = int(cur_chk.fetchone()["cnt"])
+        if published_today >= daily_limit:
+            conn_chk.close()
+            skipped_limits += 1
+            continue
+
+        min_interval = int(acc_cfg.get("min_interval_minutes") or 0)
+        if min_interval > 0 and due.get("scheduling_mode") != "immediate":
+            cur_chk.execute(
+                """
+                SELECT published_at FROM scheduled_posts
+                WHERE account_key = ?
+                  AND status IN ('published', 'published_safe_mode')
+                  AND published_at IS NOT NULL
+                ORDER BY published_at DESC
+                LIMIT 1
+                """,
+                (acc_key,),
+            )
+            last_pub_row = cur_chk.fetchone()
+            if last_pub_row and last_pub_row["published_at"]:
+                try:
+                    last_pub_dt = datetime.fromisoformat(last_pub_row["published_at"])
+                    if last_pub_dt.tzinfo is not None:
+                        last_pub_dt = last_pub_dt.astimezone(default_tz).replace(tzinfo=None)
+                    if (current_dt - last_pub_dt).total_seconds() < min_interval * 60:
+                        conn_chk.close()
+                        skipped_limits += 1
+                        continue
+                except Exception:
+                    pass
+        conn_chk.close()
+
         conn = database.get_connection()
         cursor = conn.cursor()
         cursor.execute(
@@ -1813,6 +2026,12 @@ def run_pending_scheduled_posts(now: Optional[datetime] = None) -> Dict[str, Any
                         post_id,
                     ),
                 )
+                conn.commit()
+                if post.get("recurrence_rule"):
+                    try:
+                        _schedule_next_recurrence(post)
+                    except Exception:
+                        pass
             else:
                 err_msg = result.get("error") or "Publishing failed"
                 cat, retryable = classify_publishing_error(err_msg)
@@ -1835,6 +2054,7 @@ def run_pending_scheduled_posts(now: Optional[datetime] = None) -> Dict[str, Any
                     """,
                     (new_status, cat, err_msg, next_retry, post_id),
                 )
+                conn.commit()
         except Exception as exc:
             err_msg = str(exc)
             cat, retryable = classify_publishing_error(err_msg)
@@ -1854,11 +2074,20 @@ def run_pending_scheduled_posts(now: Optional[datetime] = None) -> Dict[str, Any
                 """,
                 (new_status, cat, err_msg, next_retry, post_id),
             )
-        conn.commit()
+            conn.commit()
         conn.close()
         processed += 1
 
-    return {"processed": processed, "safe_mode": safe_mode, "checked_at": now_iso}
+    return {
+        "processed": processed,
+        "skipped_paused": skipped_paused,
+        "skipped_limits": skipped_limits,
+        "skipped_approval": skipped_approval,
+        "blocked_by_kill_switch": False,
+        "paused": False,
+        "safe_mode": safe_mode,
+        "checked_at": now_iso,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1969,6 +2198,14 @@ def update_scheduled_post(post_id: int, updates: Dict[str, Any]) -> Tuple[Option
         if new_status not in allowed:
             conn.close()
             return None, f"Unsafe status transition from '{current_status}' to '{new_status}' is not allowed."
+        if (
+            new_status == "scheduled"
+            and get_account_publishing_approval_mode(post["account_key"]) == "MANUAL_APPROVAL"
+            and not int(post["manual_approved"] or 0)
+            and not updates.get("manual_approved")
+        ):
+            conn.close()
+            return None, "Account requires manual approval before scheduling. Approve the post explicitly."
 
     fields = []
     params: List[Any] = []
@@ -1992,86 +2229,170 @@ def update_scheduled_post(post_id: int, updates: Dict[str, Any]) -> Tuple[Option
 
 
 def publish_post_now(post_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Publish a post immediately, respecting safe_test_mode."""
-    conn = database.get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
-    post = cursor.fetchone()
-    if not post:
-        conn.close()
-        return None, "Scheduled post not found"
-
-    if post["status"] in SENT_STATUSES:
-        conn.close()
-        return None, f"Post is already '{post['status']}'"
-
-    safe_mode = str(database.get_settings().get("safe_test_mode", "true")).lower() == "true"
-    now_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    if safe_mode:
-        mock_id = f"safe_mock_{post['platform']}_{post_id}"
-        cursor.execute(
-            """
-            UPDATE scheduled_posts
-            SET status = 'published_safe_mode',
-                published_at = ?,
-                external_post_id = ?,
-                error_message = NULL,
-                error_category = NULL,
-                next_retry_at = NULL,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (now_iso, mock_id, post_id),
-        )
-        conn.commit()
-        cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
-        row = cursor.fetchone()
-        updated = dict(row) if row else dict(post)
-        conn.close()
-        return updated, None
-
-    if str(database.get_settings().get("global_kill_switch", "false")).lower() == "true":
-        conn.close()
+    """Publish a post immediately using an atomic BEGIN IMMEDIATE claim, enforcing Emergency Stop, manual approval, and safe_test_mode."""
+    settings = database.get_settings()
+    if str(settings.get("global_kill_switch", "false")).lower() == "true":
         return None, "Emergency Stop (global_kill_switch) is active."
 
-    adapter = get_platform_adapter(post["platform"])
-    res = adapter.publish(dict(post), safe_mode=False)
-    if res.get("success"):
+    safe_mode = str(settings.get("safe_test_mode", "true")).lower() == "true"
+    now_iso = datetime.now(_safe_zoneinfo(DEFAULT_TIMEZONE)).strftime("%Y-%m-%dT%H:%M:%S")
+
+    conn = database.get_connection()
+    cursor = conn.cursor()
+    post_dict: Optional[Dict[str, Any]] = None
+    try:
+        cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
+        post = cursor.fetchone()
+        if not post:
+            conn.rollback()
+            return None, "Scheduled post not found"
+
+        post_dict = dict(post)
+        status = post_dict["status"]
+        if status in SENT_STATUSES:
+            conn.rollback()
+            return None, f"Post is already '{status}'"
+
+        if status in ("publishing", "uploading", "processing"):
+            conn.rollback()
+            return None, f"Post is already '{status}'"
+
+        if status == "pending_approval" and not int(post_dict.get("manual_approved") or 0):
+            conn.rollback()
+            return None, "Post requires manual approval before publishing."
+
+        if get_account_publishing_approval_mode(post_dict["account_key"]) == "MANUAL_APPROVAL" and not int(post_dict.get("manual_approved") or 0):
+            conn.rollback()
+            return None, "Account requires manual approval before publishing."
+
+        if safe_mode:
+            mock_id = f"safe_mock_{post_dict['platform']}_{post_id}"
+            cursor.execute(
+                """
+                UPDATE scheduled_posts
+                SET status = 'published_safe_mode',
+                    published_at = ?,
+                    external_post_id = ?,
+                    error_message = NULL,
+                    error_category = NULL,
+                    next_retry_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                  AND status NOT IN ('published', 'published_safe_mode', 'publishing', 'uploading', 'processing', 'cancelled')
+                """,
+                (now_iso, mock_id, post_id),
+            )
+            if cursor.rowcount != 1:
+                conn.rollback()
+                return None, f"Post could not be claimed for safe-mode publishing (status='{status}')"
+            conn.commit()
+            cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
+            row = cursor.fetchone()
+            return (dict(row) if row else post_dict), None
+
+        # Atomic live-mode claim before any external network operation
         cursor.execute(
             """
             UPDATE scheduled_posts
-            SET status = 'published',
-                published_at = ?,
-                external_post_id = ?,
-                permalink = ?,
-                error_message = NULL,
-                error_category = NULL,
-                next_retry_at = NULL,
+            SET status = 'publishing',
+                last_attempt_at = ?,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
+              AND status IN ('scheduled', 'pending_approval', 'retry_waiting', 'failed', 'auth_required', 'draft')
             """,
-            (now_iso, res.get("external_post_id"), res.get("permalink"), post_id),
+            (now_iso, post_id),
         )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            return None, f"Post could not be claimed for publishing (status='{status}')"
         conn.commit()
-        cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
-        row = cursor.fetchone()
-        updated = dict(row) if row else dict(post)
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None, f"Failed to claim post for publishing: {exc}"
+    finally:
         conn.close()
-        return updated, None
+
+    try:
+        adapter = get_platform_adapter(post_dict["platform"])
+        res = adapter.publish(post_dict, safe_mode=False)
+    except Exception as exc:
+        res = {"success": False, "status": "failed", "error": f"Adapter exception: {exc}"}
+
+    ext_id = res.get("external_post_id") or post_dict.get("external_post_id")
+    permalink = res.get("permalink") or post_dict.get("permalink")
+
+    if res.get("success"):
+        conn2 = database.get_connection()
+        try:
+            c2 = conn2.cursor()
+            c2.execute(
+                """
+                UPDATE scheduled_posts
+                SET status = 'published',
+                    published_at = ?,
+                    external_post_id = ?,
+                    permalink = ?,
+                    error_message = NULL,
+                    error_category = NULL,
+                    next_retry_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (now_iso, ext_id, permalink, post_id),
+            )
+            conn2.commit()
+            c2.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
+            row = c2.fetchone()
+            return (dict(row) if row else post_dict), None
+        except Exception as db_exc:
+            logger.error(
+                "CRITICAL: External publish succeeded for post_id=%s (external_post_id=%s, permalink=%s) but DB update failed: %s",
+                post_id, ext_id, permalink, db_exc,
+            )
+            return None, f"External publish succeeded (external_post_id={ext_id}) but DB update failed: {db_exc}"
+        finally:
+            conn2.close()
 
     err_msg = res.get("error") or "Publish failed"
-    cursor.execute(
-        """
-        UPDATE scheduled_posts
-        SET status = 'failed',
-            error_message = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-        """,
-        (err_msg, post_id),
-    )
-    conn.commit()
-    conn.close()
+    err_lower = err_msg.lower()
+    is_uncertain = any(tok in err_lower for tok in ("uncertain", "timeout", "timed out", "upload exception", "adapter exception", "connection"))
+
+    conn2 = database.get_connection()
+    try:
+        c2 = conn2.cursor()
+        if is_uncertain:
+            # Keep status='publishing' so uncertain external uploads are never auto-retried or re-claimed
+            c2.execute(
+                """
+                UPDATE scheduled_posts
+                SET status = 'publishing',
+                    external_post_id = COALESCE(?, external_post_id),
+                    permalink = COALESCE(?, permalink),
+                    error_message = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (ext_id, permalink, err_msg, post_id),
+            )
+        else:
+            c2.execute(
+                """
+                UPDATE scheduled_posts
+                SET status = 'failed',
+                    external_post_id = COALESCE(?, external_post_id),
+                    error_message = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (ext_id, err_msg, post_id),
+            )
+        conn2.commit()
+    finally:
+        conn2.close()
     return None, err_msg
 
 
@@ -2082,6 +2403,9 @@ def create_publishing_post(data: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any
     status = data.get("status") or "draft"
     if status not in ("draft", "pending_approval", "scheduled"):
         return None, f"Invalid initial status '{status}'"
+    manual_approved = 1 if data.get("manual_approved") else 0
+    if status == "scheduled" and get_account_publishing_approval_mode(account_key) == "MANUAL_APPROVAL" and not manual_approved:
+        status = "pending_approval"
 
     now_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     scheduled_at = data.get("scheduled_at") or now_iso
@@ -2098,8 +2422,8 @@ def create_publishing_post(data: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any
         INSERT INTO scheduled_posts (
             account_key, platform, zodiac_index, zodiac_tamil, zodiac_english,
             category, original_filename, media_path, caption, hashtags,
-            scheduled_at, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            scheduled_at, status, manual_approved
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             account_key,
@@ -2114,6 +2438,7 @@ def create_publishing_post(data: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any
             hashtags,
             scheduled_at,
             status,
+            manual_approved,
         ),
     )
     post_id = cursor.lastrowid
@@ -2122,3 +2447,770 @@ def create_publishing_post(data: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any
     created = dict(cursor.fetchone())
     conn.close()
     return created, None
+
+
+
+# ---------------------------------------------------------------------------
+# Smart Auto Post Scheduler (Phases 2, 3, 4, 5)
+# ---------------------------------------------------------------------------
+
+ACTIVE_QUEUE_STATUSES = (
+    "scheduled",
+    "publishing",
+    "uploading",
+    "processing",
+    "retry_waiting",
+    "pending_approval",
+)
+
+SMART_SCHEDULING_MODES = (
+    "next_available",
+    "best_time",
+    "after_queue",
+    "prioritize",
+    "immediate",
+    "specific",
+    "recurring",
+)
+
+
+def compute_content_hash(
+    account_key: str,
+    media_path: str = "",
+    caption: str = "",
+    original_filename: str = "",
+) -> str:
+    """Compute a deterministic hash for duplicate scheduling prevention."""
+    normalized = "|".join([
+        (account_key or "").strip().lower(),
+        (media_path or "").strip(),
+        (original_filename or "").strip().lower(),
+        re.sub(r"\s+", " ", (caption or "").strip()),
+    ])
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+
+
+def normalize_scheduled_at(dt_value: Any, tz_name: str = DEFAULT_TIMEZONE) -> str:
+    """Normalize a datetime or ISO string into the target timezone (default Asia/Kolkata) as YYYY-MM-DDTHH:MM:SS."""
+    tz = _safe_zoneinfo(tz_name)
+    if isinstance(dt_value, datetime):
+        dt = dt_value
+    else:
+        raw = str(dt_value or "").strip()
+        if not raw:
+            raise ValueError("scheduled_at cannot be empty")
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(tz).replace(tzinfo=None)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def is_scheduler_paused(account_key: Optional[str] = None) -> bool:
+    """Return True if global scheduler is paused or the specified account_key queue is paused."""
+    settings = database.get_settings()
+    if str(settings.get("scheduler_paused", "false")).lower() == "true":
+        return True
+    if account_key:
+        acc_cfg = get_posting_schedule_settings(account_key)
+        return bool(acc_cfg.get("is_paused"))
+    return False
+
+
+def pause_scheduler(account_key: Optional[str] = None) -> Dict[str, Any]:
+    """Pause the scheduler globally or for a specific account_key."""
+    if account_key and account_key != "all":
+        updated = save_posting_schedule_settings(account_key, is_paused=True)
+        return {"scope": "account", "account_key": account_key, "paused": True, "settings": updated}
+    database.set_setting("scheduler_paused", "true")
+    return {"scope": "global", "account_key": "all", "paused": True}
+
+
+def resume_scheduler(account_key: Optional[str] = None) -> Dict[str, Any]:
+    """Resume the scheduler globally or for a specific account_key."""
+    if account_key and account_key != "all":
+        updated = save_posting_schedule_settings(account_key, is_paused=False)
+        return {"scope": "account", "account_key": account_key, "paused": False, "settings": updated}
+    database.set_setting("scheduler_paused", "false")
+    return {"scope": "global", "account_key": "all", "paused": False}
+
+
+def detect_scheduling_conflict(
+    account_key: str,
+    scheduled_at: str,
+    exclude_post_id: Optional[int] = None,
+    check_interval: bool = True,
+    check_daily_limit: bool = True,
+) -> Optional[str]:
+    """Check for exact slot conflict, min_interval_minutes proximity, and daily_limit."""
+    acc_cfg = get_posting_schedule_settings(account_key)
+    tz_name = acc_cfg.get("timezone") or DEFAULT_TIMEZONE
+    norm_ts = normalize_scheduled_at(scheduled_at, tz_name)
+    target_dt = datetime.fromisoformat(norm_ts)
+    target_date = norm_ts[:10]
+
+    conn = database.get_connection()
+    cursor = conn.cursor()
+    query = """
+        SELECT id, scheduled_at, status FROM scheduled_posts
+        WHERE account_key = ?
+          AND status IN ('scheduled', 'publishing', 'uploading', 'processing', 'retry_waiting')
+    """
+    params: List[Any] = [account_key]
+    if exclude_post_id is not None:
+        query += " AND id != ?"
+        params.append(exclude_post_id)
+    cursor.execute(query, params)
+    active_rows = [dict(r) for r in cursor.fetchall()]
+
+    for row in active_rows:
+        if row["scheduled_at"] == norm_ts:
+            conn.close()
+            return f"Slot conflict: another post (ID {row['id']}) is already scheduled at {norm_ts} for {account_key}"
+
+    min_interval = int(acc_cfg.get("min_interval_minutes") or 0)
+    if check_interval and min_interval > 0:
+        for row in active_rows:
+            try:
+                other_dt = datetime.fromisoformat(row["scheduled_at"])
+                diff_min = abs((target_dt - other_dt).total_seconds()) / 60.0
+                if diff_min < min_interval:
+                    conn.close()
+                    return (
+                        f"Interval conflict: post ID {row['id']} at {row['scheduled_at']} is within "
+                        f"{min_interval} minutes for {account_key}"
+                    )
+            except Exception:
+                pass
+
+    if check_daily_limit:
+        daily_limit = int(acc_cfg.get("daily_limit") or DEFAULT_DAILY_LIMIT)
+        cursor.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM scheduled_posts
+            WHERE account_key = ?
+              AND id != COALESCE(?, -1)
+              AND status IN ('scheduled', 'publishing', 'uploading', 'processing', 'retry_waiting', 'published', 'published_safe_mode')
+              AND substr(scheduled_at, 1, 10) = ?
+            """,
+            (account_key, exclude_post_id, target_date),
+        )
+        day_count = int(cursor.fetchone()["cnt"])
+        if day_count >= daily_limit:
+            conn.close()
+            return f"Daily limit reached ({daily_limit} posts/day) on {target_date} for {account_key}"
+
+    conn.close()
+    return None
+
+
+def check_duplicate_post(
+    account_key: str,
+    media_path: str = "",
+    caption: str = "",
+    original_filename: str = "",
+    exclude_post_id: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return an existing active post if identical content is already queued for account_key."""
+    c_hash = compute_content_hash(account_key, media_path, caption, original_filename)
+    conn = database.get_connection()
+    cursor = conn.cursor()
+    query = """
+        SELECT id, scheduled_at, status FROM scheduled_posts
+        WHERE account_key = ?
+          AND content_hash = ?
+          AND status IN ('scheduled', 'publishing', 'uploading', 'processing', 'retry_waiting', 'pending_approval')
+    """
+    params: List[Any] = [account_key, c_hash]
+    if exclude_post_id is not None:
+        query += " AND id != ?"
+        params.append(exclude_post_id)
+    query += " LIMIT 1"
+    cursor.execute(query, params)
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_best_available_times(account_key: str) -> List[str]:
+    """Return best posting times using ONLY configured best_times, verified historical publishes, or configured slots."""
+    acc_cfg = get_posting_schedule_settings(account_key)
+    configured_best = acc_cfg.get("best_times") or []
+    if configured_best:
+        return list(configured_best)
+
+    # Verified historical published post times for this account_key
+    conn = database.get_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT substr(published_at, 12, 5) AS hhmm, COUNT(*) AS cnt
+        FROM scheduled_posts
+        WHERE account_key = ?
+          AND status IN ('published', 'published_safe_mode')
+          AND published_at IS NOT NULL
+          AND length(published_at) >= 16
+        GROUP BY hhmm
+        ORDER BY cnt DESC, hhmm ASC
+        LIMIT 5
+        """,
+        (account_key,),
+    )
+    hist_times = [row["hhmm"] for row in cursor.fetchall() if row["hhmm"] and re.match(r"^\d{2}:\d{2}$", row["hhmm"])]
+    conn.close()
+    if hist_times:
+        return hist_times
+
+    # Fall back to explicitly configured posting_slots for this account_key
+    slots = get_posting_slots(account_key)
+    slot_times: List[str] = []
+    for s in slots:
+        t = str(s.get("slot_time") or "").strip()
+        if t and t not in slot_times:
+            slot_times.append(t)
+    return slot_times
+
+
+def _find_next_slot_for_account(
+    account_key: str,
+    start_from: Optional[datetime] = None,
+    candidate_times_override: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Find the earliest conflict-free slot for account_key respecting enabled_days, weekly_goal, daily_limit, and min_interval."""
+    acc_cfg = get_posting_schedule_settings(account_key)
+    tz = _safe_zoneinfo(acc_cfg.get("timezone"))
+    if start_from is None:
+        now = datetime.now(tz).replace(tzinfo=None)
+    elif start_from.tzinfo is not None:
+        now = start_from.astimezone(tz).replace(tzinfo=None)
+    else:
+        now = start_from
+
+    enabled_days = set(acc_cfg.get("enabled_days") or DEFAULT_ENABLED_DAYS)
+    slots = get_posting_slots(account_key)
+    if candidate_times_override:
+        slots = [{"day_of_week": -1, "slot_time": t} for t in candidate_times_override]
+    elif not slots:
+        slots = [{"day_of_week": -1, "slot_time": "09:00"}, {"day_of_week": -1, "slot_time": "18:00"}]
+
+    for day_offset in range(0, 180):
+        candidate_date = (now + timedelta(days=day_offset)).date()
+        weekday = candidate_date.weekday()
+        if weekday not in enabled_days:
+            continue
+
+        day_slots = [s for s in slots if int(s.get("day_of_week", -1)) in (-1, weekday)]
+        day_slots.sort(key=lambda s: s.get("slot_time", "00:00"))
+        for slot in day_slots:
+            hh_mm = str(slot.get("slot_time") or "").strip()
+            try:
+                hour, minute = map(int, hh_mm.split(":"))
+            except ValueError:
+                continue
+            cand_dt = datetime(candidate_date.year, candidate_date.month, candidate_date.day, hour, minute, 0)
+            if cand_dt <= now:
+                continue
+            iso_str = cand_dt.strftime("%Y-%m-%dT%H:%M:00")
+            if detect_scheduling_conflict(account_key, iso_str) is None:
+                return iso_str
+    return None
+
+
+def _parse_recurrence_rule(rule: Any) -> Dict[str, Any]:
+    """Validate and normalize a recurrence rule ('daily', 'weekly', 'monthly', or dict)."""
+    if isinstance(rule, str):
+        raw = rule.strip()
+        if raw.startswith("{"):
+            rule = json.loads(raw)
+        else:
+            rule = {"freq": raw.lower(), "interval": 1}
+    if not isinstance(rule, dict):
+        raise ValueError("Invalid recurrence_rule format")
+    freq = str(rule.get("freq") or "").lower().strip()
+    if freq not in ("daily", "weekly", "monthly"):
+        raise ValueError("recurrence_rule freq must be 'daily', 'weekly', or 'monthly'")
+    interval = max(1, int(rule.get("interval") or 1))
+    end_date = rule.get("end_date")
+    days = rule.get("days")
+    if days is not None:
+        days = sorted({int(d) for d in days if 0 <= int(d) <= 6})
+    return {"freq": freq, "interval": interval, "days": days, "end_date": end_date}
+
+
+def _compute_next_occurrence(current_iso: str, rule_dict: Dict[str, Any]) -> Optional[str]:
+    """Compute the next occurrence ISO timestamp from current_iso and parsed recurrence rule."""
+    dt = datetime.fromisoformat(current_iso)
+    freq = rule_dict["freq"]
+    interval = int(rule_dict.get("interval") or 1)
+    if freq == "daily":
+        next_dt = dt + timedelta(days=interval)
+    elif freq == "weekly":
+        days = rule_dict.get("days")
+        if days:
+            next_dt = None
+            for offset in range(1, 7 * interval + 8):
+                cand = dt + timedelta(days=offset)
+                if cand.weekday() in days:
+                    next_dt = cand
+                    break
+            if next_dt is None:
+                next_dt = dt + timedelta(weeks=interval)
+        else:
+            next_dt = dt + timedelta(weeks=interval)
+    elif freq == "monthly":
+        total_months = dt.month - 1 + interval
+        year = dt.year + total_months // 12
+        month = total_months % 12 + 1
+        max_day = monthrange(year, month)[1]
+        day = min(dt.day, max_day)
+        next_dt = dt.replace(year=year, month=month, day=day)
+    else:
+        return None
+
+    end_date = rule_dict.get("end_date")
+    if end_date:
+        end_str = str(end_date)[:10]
+        if next_dt.strftime("%Y-%m-%d") > end_str:
+            return None
+    return next_dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _schedule_next_recurrence(post: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Create the next recurring post instance after a recurring post is published."""
+    raw_rule = post.get("recurrence_rule")
+    if not raw_rule:
+        return None
+    rule_dict = _parse_recurrence_rule(raw_rule)
+    next_iso = _compute_next_occurrence(post["scheduled_at"], rule_dict)
+    if not next_iso:
+        return None
+
+    account_key = post["account_key"]
+    if detect_scheduling_conflict(account_key, next_iso, check_interval=False, check_daily_limit=False):
+        return None
+
+    parent_id = post.get("recurrence_parent_id") or post.get("id")
+    c_hash = post.get("content_hash") or compute_content_hash(
+        account_key, post.get("media_path") or "", post.get("caption") or "", post.get("original_filename") or ""
+    )
+    acc_approval = get_account_publishing_approval_mode(account_key)
+    next_status = "pending_approval" if acc_approval == "MANUAL_APPROVAL" else "scheduled"
+    next_approved = 0 if acc_approval == "MANUAL_APPROVAL" else int(post.get("manual_approved") or 0)
+    conn = database.get_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO scheduled_posts (
+            batch_id, account_key, platform, zodiac_index, zodiac_tamil, zodiac_english,
+            category, original_filename, media_path, thumbnail_path,
+            caption, hashtags, scheduled_at, status, priority, queue_order,
+            scheduling_mode, recurrence_rule, recurrence_parent_id, content_hash, manual_approved
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recurring', ?, ?, ?, ?)
+        """,
+        (
+            post.get("batch_id"),
+            account_key,
+            post["platform"],
+            int(post.get("zodiac_index") or 0),
+            post.get("zodiac_tamil") or "",
+            post.get("zodiac_english") or "Custom",
+            post.get("category") or "General Astrology",
+            post.get("original_filename") or "recurring_post.mp4",
+            post.get("media_path") or "",
+            post.get("thumbnail_path"),
+            post.get("caption") or "",
+            post.get("hashtags") or "",
+            next_iso,
+            next_status,
+            int(post.get("priority") or 0),
+            int(post.get("queue_order") or 0),
+            json.dumps(rule_dict),
+            parent_id,
+            c_hash,
+            next_approved,
+        ),
+    )
+    new_id = cursor.lastrowid
+    conn.commit()
+    cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (new_id,))
+    created = dict(cursor.fetchone())
+    conn.close()
+    return created
+
+
+def smart_schedule_post(data: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Schedule a post using one of the 7 smart scheduling modes with conflict & duplicate protection."""
+    account_key = (data.get("account_key") or "facebook:default").strip()
+    platform = (data.get("platform") or account_key.split(":")[0]).strip().lower()
+    mode = (data.get("mode") or "next_available").strip().lower()
+    if mode not in SMART_SCHEDULING_MODES:
+        return None, f"Unsupported scheduling mode '{mode}'"
+
+    acc_cfg = get_posting_schedule_settings(account_key)
+    tz_name = acc_cfg.get("timezone") or DEFAULT_TIMEZONE
+    tz = _safe_zoneinfo(tz_name)
+    current_dt = now or datetime.now(tz)
+    if current_dt.tzinfo is not None:
+        current_dt = current_dt.astimezone(tz).replace(tzinfo=None)
+
+    caption = data.get("caption") or ""
+    hashtags = data.get("hashtags") or ""
+    media_path = data.get("media_path") or ""
+    original_filename = data.get("original_filename") or "custom_post.mp4"
+    allow_duplicate = bool(data.get("allow_duplicate", False))
+
+    if not allow_duplicate:
+        dup = check_duplicate_post(account_key, media_path, caption, original_filename)
+        if dup:
+            return None, f"Duplicate post detected: already queued as ID {dup['id']} at {dup['scheduled_at']} ({dup['status']})"
+
+    priority = int(data.get("priority") or 0)
+    recurrence_rule_json: Optional[str] = None
+
+    if mode == "immediate":
+        scheduled_at = current_dt.strftime("%Y-%m-%dT%H:%M:%S")
+        priority = max(priority, 5)
+    elif mode == "specific":
+        if not data.get("scheduled_at"):
+            return None, "scheduled_at is required for 'specific' mode"
+        try:
+            scheduled_at = normalize_scheduled_at(data["scheduled_at"], tz_name)
+        except Exception as exc:
+            return None, f"Invalid scheduled_at format: {exc}"
+        conflict = detect_scheduling_conflict(account_key, scheduled_at)
+        if conflict:
+            return None, conflict
+    elif mode == "best_time":
+        best_times = get_best_available_times(account_key)
+        if not best_times:
+            return None, "No configured best times, verified history, or posting slots available for this channel"
+        scheduled_at = _find_next_slot_for_account(account_key, start_from=current_dt, candidate_times_override=best_times)
+        if not scheduled_at:
+            return None, "Could not find an available best-time slot within 180 days"
+    elif mode == "after_queue":
+        conn = database.get_connection()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT MAX(scheduled_at) AS max_ts FROM scheduled_posts
+            WHERE account_key = ?
+              AND status IN ('scheduled', 'publishing', 'uploading', 'processing', 'retry_waiting')
+            """,
+            (account_key,),
+        )
+        row = cur.fetchone()
+        conn.close()
+        anchor = current_dt
+        if row and row["max_ts"]:
+            try:
+                max_dt = datetime.fromisoformat(row["max_ts"])
+                if max_dt > anchor:
+                    anchor = max_dt
+            except Exception:
+                pass
+        scheduled_at = _find_next_slot_for_account(account_key, start_from=anchor)
+        if not scheduled_at:
+            return None, "Could not find an available slot after the existing queue"
+    elif mode == "prioritize":
+        priority = max(priority, 10)
+        if data.get("scheduled_at"):
+            scheduled_at = normalize_scheduled_at(data["scheduled_at"], tz_name)
+            conflict = detect_scheduling_conflict(account_key, scheduled_at)
+            if conflict:
+                return None, conflict
+        else:
+            scheduled_at = _find_next_slot_for_account(account_key, start_from=current_dt)
+            if not scheduled_at:
+                return None, "Could not find an available slot for prioritized post"
+    elif mode == "recurring":
+        if not data.get("recurrence_rule"):
+            return None, "recurrence_rule is required for 'recurring' mode"
+        try:
+            rule_dict = _parse_recurrence_rule(data["recurrence_rule"])
+            recurrence_rule_json = json.dumps(rule_dict)
+        except Exception as exc:
+            return None, str(exc)
+        if data.get("scheduled_at"):
+            scheduled_at = normalize_scheduled_at(data["scheduled_at"], tz_name)
+            conflict = detect_scheduling_conflict(account_key, scheduled_at)
+            if conflict:
+                return None, conflict
+        else:
+            scheduled_at = _find_next_slot_for_account(account_key, start_from=current_dt)
+            if not scheduled_at:
+                return None, "Could not find an available starting slot for recurring schedule"
+    else:
+        # next_available
+        scheduled_at = _find_next_slot_for_account(account_key, start_from=current_dt)
+        if not scheduled_at:
+            return None, "Could not find an available posting slot"
+
+    account_requires_approval = acc_cfg.get("publishing_approval_mode") == "MANUAL_APPROVAL"
+    require_approval = bool(data.get("require_manual_approval", False)) or account_requires_approval
+    manual_approved = 1 if data.get("manual_approved") else 0
+    requested_status = data.get("status")
+    if requested_status == "draft":
+        status = "draft"
+    elif require_approval and not manual_approved:
+        status = "pending_approval"
+    elif requested_status in ("pending_approval", "scheduled"):
+        status = requested_status
+    else:
+        status = "scheduled"
+
+    c_hash = compute_content_hash(account_key, media_path, caption, original_filename)
+
+    conn = database.get_connection()
+    cursor = conn.cursor()
+    if mode == "prioritize":
+        cursor.execute(
+            "UPDATE scheduled_posts SET queue_order = queue_order + 1 WHERE account_key = ? AND status IN ('scheduled', 'retry_waiting')",
+            (account_key,),
+        )
+        queue_order = 0
+    else:
+        cursor.execute(
+            "SELECT COALESCE(MAX(queue_order), -1) + 1 FROM scheduled_posts WHERE account_key = ?",
+            (account_key,),
+        )
+        queue_order = int(cursor.fetchone()[0])
+
+    cursor.execute(
+        """
+        INSERT INTO scheduled_posts (
+            account_key, platform, zodiac_index, zodiac_tamil, zodiac_english,
+            category, original_filename, media_path, caption, hashtags,
+            scheduled_at, status, priority, queue_order, scheduling_mode,
+            recurrence_rule, content_hash, manual_approved
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            account_key,
+            platform,
+            int(data.get("zodiac_index") or 0),
+            data.get("zodiac_tamil") or "",
+            data.get("zodiac_english") or "Custom",
+            data.get("category") or "General Astrology",
+            original_filename,
+            media_path,
+            caption,
+            hashtags,
+            scheduled_at,
+            status,
+            priority,
+            queue_order,
+            mode,
+            recurrence_rule_json,
+            c_hash,
+            manual_approved,
+        ),
+    )
+    post_id = cursor.lastrowid
+    conn.commit()
+    cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
+    created = dict(cursor.fetchone())
+    conn.close()
+    return created, None
+
+
+def prioritize_post(post_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Promote a queued post to high priority (priority=10, queue_order=0)."""
+    conn = database.get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return None, "Scheduled post not found"
+    post = dict(row)
+    if post["status"] in SENT_STATUSES or post["status"] == "cancelled":
+        conn.close()
+        return None, f"Cannot prioritize post in status '{post['status']}'"
+
+    cursor.execute(
+        "UPDATE scheduled_posts SET queue_order = queue_order + 1 WHERE account_key = ? AND id != ?",
+        (post["account_key"], post_id),
+    )
+    cursor.execute(
+        "UPDATE scheduled_posts SET priority = 10, queue_order = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (post_id,),
+    )
+    conn.commit()
+    cursor.execute("SELECT * FROM scheduled_posts WHERE id = ?", (post_id,))
+    updated = dict(cursor.fetchone())
+    conn.close()
+    return updated, None
+
+
+def reorder_queue(
+    account_key: str,
+    ordered_post_ids: List[int],
+    reassign_slots: bool = True,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Reorder queued posts for an account_key (e.g., via drag-and-drop), optionally reassigning slot timestamps."""
+    if not ordered_post_ids:
+        return [], "ordered_post_ids cannot be empty"
+
+    conn = database.get_connection()
+    cursor = conn.cursor()
+    placeholders = ",".join("?" for _ in ordered_post_ids)
+    cursor.execute(
+        f"SELECT * FROM scheduled_posts WHERE account_key = ? AND id IN ({placeholders})",
+        (account_key, *ordered_post_ids),
+    )
+    found = {row["id"]: dict(row) for row in cursor.fetchall()}
+    if len(found) != len(ordered_post_ids):
+        conn.close()
+        return [], "One or more post IDs do not belong to the specified account_key"
+
+    sorted_times = sorted(found[pid]["scheduled_at"] for pid in ordered_post_ids)
+    for idx, pid in enumerate(ordered_post_ids):
+        if reassign_slots:
+            cursor.execute(
+                "UPDATE scheduled_posts SET queue_order = ?, scheduled_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (idx, sorted_times[idx], pid),
+            )
+        else:
+            cursor.execute(
+                "UPDATE scheduled_posts SET queue_order = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (idx, pid),
+            )
+
+    conn.commit()
+    cursor.execute(
+        f"SELECT * FROM scheduled_posts WHERE id IN ({placeholders}) ORDER BY queue_order ASC, scheduled_at ASC",
+        tuple(ordered_post_ids),
+    )
+    updated = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+    return updated, None
+
+
+def get_scheduler_dashboard(
+    account_key: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Return comprehensive Scheduler Dashboard state for Phase 5."""
+    settings = database.get_settings()
+    tz = _safe_zoneinfo(DEFAULT_TIMEZONE)
+    current_dt = now or datetime.now(tz)
+    if current_dt.tzinfo is not None:
+        current_dt = current_dt.astimezone(tz).replace(tzinfo=None)
+    today_str = current_dt.strftime("%Y-%m-%d")
+    iso_year, iso_week, _ = current_dt.isocalendar()
+
+    conn = database.get_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT * FROM scheduled_posts ORDER BY priority DESC, queue_order ASC, scheduled_at ASC, id ASC"
+    )
+    all_posts = [dict(r) for r in cursor.fetchall()]
+    conn.close()
+
+    if account_key and account_key != "all":
+        scoped_posts = [p for p in all_posts if p.get("account_key") == account_key]
+    else:
+        scoped_posts = all_posts
+
+    todays_scheduled = [
+        p for p in scoped_posts
+        if (p.get("scheduled_at") or "").startswith(today_str) and p.get("status") in QUEUE_STATUSES
+    ]
+    pending_queue = [p for p in scoped_posts if p.get("status") in QUEUE_STATUSES]
+    published_posts = [p for p in scoped_posts if p.get("status") in SENT_STATUSES]
+    failed_posts = [p for p in scoped_posts if p.get("status") in ("failed", "retry_waiting", "auth_required")]
+
+    scheduled_only = [p for p in pending_queue if p.get("status") == "scheduled" and p.get("scheduled_at")]
+    scheduled_only.sort(key=lambda p: p["scheduled_at"])
+    next_scheduled_at = scheduled_only[0]["scheduled_at"] if scheduled_only else None
+
+    default_channels = [
+        ("facebook:default", "facebook"),
+        ("instagram:default", "instagram"),
+        ("youtube:default", "youtube"),
+    ]
+    seen_keys = {ak for ak, _ in default_channels}
+    for p in all_posts:
+        ak = p.get("account_key")
+        if ak and ak not in seen_keys:
+            seen_keys.add(ak)
+            default_channels.append((ak, p.get("platform") or ak.split(":")[0]))
+
+    platform_status: List[Dict[str, Any]] = []
+    weekly_goals: List[Dict[str, Any]] = []
+    for ak, plat in default_channels:
+        cfg = get_posting_schedule_settings(ak)
+        ch_posts = [p for p in all_posts if p.get("account_key") == ak]
+        ch_queued = [p for p in ch_posts if p.get("status") in QUEUE_STATUSES]
+        ch_sched = sorted([p["scheduled_at"] for p in ch_queued if p.get("status") == "scheduled" and p.get("scheduled_at")])
+        pub_today = sum(
+            1 for p in ch_posts
+            if p.get("status") in SENT_STATUSES and (p.get("published_at") or "").startswith(today_str)
+        )
+        weekly_pub = 0
+        weekly_sched = 0
+        for p in ch_posts:
+            ts = p.get("published_at") if p.get("status") in SENT_STATUSES else p.get("scheduled_at")
+            if not ts:
+                continue
+            try:
+                dt = datetime.fromisoformat(ts)
+                cal = dt.isocalendar()
+                if (cal.year, cal.week) == (iso_year, iso_week):
+                    if p.get("status") in SENT_STATUSES:
+                        weekly_pub += 1
+                    elif p.get("status") in QUEUE_STATUSES:
+                        weekly_sched += 1
+            except Exception:
+                pass
+        goal = int(cfg.get("weekly_goal") or DEFAULT_WEEKLY_GOAL)
+        platform_status.append({
+            "account_key": ak,
+            "platform": plat,
+            "queued_count": len(ch_queued),
+            "published_today": pub_today,
+            "daily_limit": int(cfg.get("daily_limit") or DEFAULT_DAILY_LIMIT),
+            "min_interval_minutes": int(cfg.get("min_interval_minutes") or DEFAULT_MIN_INTERVAL_MINUTES),
+            "is_paused": bool(cfg.get("is_paused")),
+            "retry_waiting_count": sum(1 for p in ch_posts if p.get("status") == "retry_waiting"),
+            "failed_count": sum(1 for p in ch_posts if p.get("status") == "failed"),
+            "auth_required_count": sum(1 for p in ch_posts if p.get("status") == "auth_required"),
+            "next_scheduled_at": ch_sched[0] if ch_sched else None,
+        })
+        weekly_goals.append({
+            "account_key": ak,
+            "platform": plat,
+            "weekly_goal": goal,
+            "weekly_published": weekly_pub,
+            "weekly_scheduled": weekly_sched,
+            "progress_pct": min(100, round(((weekly_pub + weekly_sched) / max(1, goal)) * 100)),
+        })
+
+    return {
+        "timezone": DEFAULT_TIMEZONE,
+        "today_date": today_str,
+        "scheduler_paused": str(settings.get("scheduler_paused", "false")).lower() == "true",
+        "global_kill_switch": str(settings.get("global_kill_switch", "false")).lower() == "true",
+        "safe_test_mode": str(settings.get("safe_test_mode", "true")).lower() == "true",
+        "next_scheduled_at": next_scheduled_at,
+        "counts": {
+            "todays_scheduled": len(todays_scheduled),
+            "pending_queue": len(pending_queue),
+            "published": len(published_posts),
+            "failed": sum(1 for p in failed_posts if p.get("status") == "failed"),
+            "retry_waiting": sum(1 for p in failed_posts if p.get("status") == "retry_waiting"),
+            "auth_required": sum(1 for p in failed_posts if p.get("status") == "auth_required"),
+        },
+        "todays_scheduled": todays_scheduled,
+        "pending_queue": pending_queue,
+        "published_posts": published_posts[:50],
+        "failed_posts": failed_posts,
+        "weekly_goals": weekly_goals,
+        "platform_status": platform_status,
+        "retry_summary": {
+            "retry_waiting": sum(1 for p in failed_posts if p.get("status") == "retry_waiting"),
+            "auth_required": sum(1 for p in failed_posts if p.get("status") == "auth_required"),
+            "failed": sum(1 for p in failed_posts if p.get("status") == "failed"),
+        },
+    }

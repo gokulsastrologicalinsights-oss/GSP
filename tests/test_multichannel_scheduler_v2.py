@@ -13,6 +13,8 @@ def isolated_db(tmp_path, monkeypatch):
     db_file = tmp_path / "test_multichannel.db"
     monkeypatch.setenv("GSP_DB_PATH", str(db_file))
     database.init_db()
+    for ak in ("facebook:p1", "instagram:i1", "youtube:y1"):
+        scheduler_service.save_posting_schedule_settings(ak, publishing_approval_mode="AUTOMATIC")
     return str(db_file)
 
 

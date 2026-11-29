@@ -51,11 +51,36 @@ def _sign_payload(raw_id: str, job_id: int, expires_at: int) -> str:
     return hmac.new(_get_hmac_secret(), msg, hashlib.sha256).hexdigest()
 
 
-def _is_safe_media_path(media_path: str, allowed_root: Optional[str] = None) -> Optional[str]:
-    if not media_path:
+_LEGACY_DEV_MEDIA_PREFIX = os.path.normcase(os.path.normpath(r"D:\GAI\GSP\media_storage")) + os.sep
+
+
+def resolve_media_path(media_path: str, allowed_root: Optional[str] = None) -> Optional[str]:
+    """Resolve Release-local, relative, or legacy Dev-prefixed media paths strictly within Release media_storage."""
+    if not media_path or not isinstance(media_path, str):
         return None
-    root = os.path.realpath(allowed_root or MEDIA_STORAGE_ROOT)
-    real_path = os.path.realpath(media_path)
+    raw = media_path.strip()
+    if not raw:
+        return None
+    # Reject any explicit parent traversal segments before normalization
+    if ".." in raw.replace("/", "\\").split("\\"):
+        return None
+
+    root = os.path.realpath(allowed_root or os.environ.get("GSP_MEDIA_STORAGE_ROOT") or MEDIA_STORAGE_ROOT)
+    norm_raw = os.path.normpath(raw)
+
+    norm_case = os.path.normcase(norm_raw)
+    if norm_case.startswith(_LEGACY_DEV_MEDIA_PREFIX):
+        rel_sub = norm_raw[len(_LEGACY_DEV_MEDIA_PREFIX):].lstrip("\\/")
+        candidate = os.path.join(root, rel_sub)
+    elif not os.path.isabs(norm_raw):
+        rel_sub = norm_raw.lstrip("\\/")
+        if os.path.normcase(rel_sub).startswith("media_storage" + os.sep):
+            rel_sub = rel_sub[len("media_storage" + os.sep):]
+        candidate = os.path.join(root, rel_sub)
+    else:
+        candidate = norm_raw
+
+    real_path = os.path.realpath(candidate)
     try:
         if os.path.commonpath([root, real_path]) != root:
             return None
@@ -64,6 +89,10 @@ def _is_safe_media_path(media_path: str, allowed_root: Optional[str] = None) -> 
     if not os.path.isfile(real_path) or not os.access(real_path, os.R_OK):
         return None
     return real_path
+
+
+def _is_safe_media_path(media_path: str, allowed_root: Optional[str] = None) -> Optional[str]:
+    return resolve_media_path(media_path, allowed_root=allowed_root)
 
 
 def create_temp_media_token(
