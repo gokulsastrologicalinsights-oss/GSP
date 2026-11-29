@@ -3193,22 +3193,32 @@ def send_inbox_reply(
             resolved_account_id = acct["account_id"]
             access_token = acct["access_token"]
 
-            # 5. Rate limits check
+            # 5. Rate limits check (120s interval, 30/hr, 100/day) -> queue instead of rejecting!
             commenter_key = f"{plat}:{act.get('author_name') or 'unknown'}"
             c.execute("SELECT COUNT(*) AS cnt FROM reply_rate_log WHERE replied_at >= ?", (now - 3600,))
-            if c.fetchone()["cnt"] >= MAX_REPLIES_PER_HOUR:
-                conn.rollback()
-                return {"success": False, "reason": "rate_limit_hourly_30", "error": "Hourly reply rate limit reached (30/hr)."}
+            hourly_full = c.fetchone()["cnt"] >= MAX_REPLIES_PER_HOUR
             c.execute("SELECT COUNT(*) AS cnt FROM reply_rate_log WHERE replied_at >= ?", (now - 86400,))
-            if c.fetchone()["cnt"] >= MAX_REPLIES_PER_DAY:
-                conn.rollback()
-                return {"success": False, "reason": "rate_limit_daily_100", "error": "Daily reply rate limit reached (100/day)."}
+            daily_full = c.fetchone()["cnt"] >= MAX_REPLIES_PER_DAY
             c.execute("SELECT MAX(replied_at) AS last_ts FROM reply_rate_log")
             last_row = c.fetchone()
-            if last_row and last_row["last_ts"] is not None and (now - last_row["last_ts"]) < MIN_REPLY_INTERVAL_SECONDS:
+            interval_wait = bool(last_row and last_row["last_ts"] is not None and (now - last_row["last_ts"]) < MIN_REPLY_INTERVAL_SECONDS)
+
+            pace_reason = None
+            pace_msg = None
+            if daily_full:
+                pace_reason = "rate_limit_daily_100"
+                pace_msg = "Daily limit (100/day) reached; queued for automatic delivery when window resets."
+            elif hourly_full:
+                pace_reason = "rate_limit_hourly_30"
+                pace_msg = "Hourly limit (30/hr) reached; queued for automatic delivery in next hour window."
+            elif interval_wait:
+                pace_reason = "rate_limit_interval_120s"
+                pace_msg = "Waiting for 120s anti-spam interval."
+
+            if pace_reason:
                 if from_queue:
                     conn.rollback()
-                    return {"success": False, "queued_waiting": True, "reason": "rate_limit_interval_120s", "error": "Waiting for 120s interval."}
+                    return {"success": False, "queued_waiting": True, "reason": pace_reason, "error": pace_msg}
                 c.execute(
                     """
                     CREATE TABLE IF NOT EXISTS queued_manual_replies (
@@ -3239,8 +3249,8 @@ def send_inbox_reply(
                     (plat, cid, text, selected_level),
                 )
                 c.execute(
-                    "UPDATE activities SET reply_text = ?, status = 'queued', reason = 'queued_120s_interval' WHERE id = ?",
-                    (text, act["id"]),
+                    "UPDATE activities SET reply_text = ?, status = 'queued', reason = ? WHERE id = ?",
+                    (text, pace_reason, act["id"]),
                 )
                 c.execute(
                     "SELECT id FROM approval_queue WHERE LOWER(platform) = ? AND comment_id = ?",
@@ -3283,7 +3293,7 @@ def send_inbox_reply(
                     "comment_id": cid,
                     "reply_text": text,
                     "selected_level": selected_level,
-                    "message": "Queued for automatic background delivery (120s anti-spam interval).",
+                    "message": pace_msg,
                 }
 
             # Ensure approval_queue row exists for audit/publishing_attempts linkage

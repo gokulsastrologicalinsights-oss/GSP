@@ -247,3 +247,34 @@ def test_uncertain_network_outcome_reconciliation():
             assert data["success"] is False
             assert data["reconciliation_required"] is True
             assert data["status"] == "reconciliation_required"
+
+
+def test_hourly_and_daily_pace_limits_queue_instead_of_failing():
+    import time
+
+    conn = database.get_connection()
+    now = int(time.time())
+    conn.execute(
+        "INSERT INTO accounts (platform, account_id, account_name, access_token, is_active) VALUES ('facebook', 'fb_q', 'FB Q', 'tok_q', 1)"
+    )
+    conn.execute(
+        "INSERT INTO activities (platform, account_id, post_id, comment_id, author_name, comment_text, status) VALUES ('facebook', 'fb_q', 'p_q', 'fb_q_1', 'UserQ', 'Nice', 'pending_review')"
+    )
+    for i in range(database.MAX_REPLIES_PER_HOUR):
+        conn.execute(
+            "INSERT INTO reply_rate_log (platform, account_id, comment_id, commenter_key, replied_at) VALUES ('facebook', 'fb_q', ?, ?, ?)",
+            (f"prev_{i}", f"facebook:u_{i}", now - 600),
+        )
+    conn.commit()
+    conn.close()
+    database.set_setting("safe_test_mode", "false")
+
+    res = database.send_inbox_reply("facebook", "fb_q_1", "Thank you!", selected_level="custom", from_queue=False)
+    assert res["success"] is True
+    assert res["queued"] is True
+    assert res["status"] == "queued"
+
+    # Worker should keep waiting instead of marking the queued item as failed
+    w_res = database.process_queued_manual_replies()
+    assert w_res["processed"] == 0
+    assert w_res.get("waiting") is True

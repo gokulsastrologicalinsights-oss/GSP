@@ -215,6 +215,16 @@ class FacebookPageAdapter(PlatformAdapter):
         caption = (post.get("caption") or "").strip()
         hashtags = (post.get("hashtags") or "").strip()
         description = f"{caption}\n\n{hashtags}".strip() if hashtags else caption
+        title = (post.get("title") or "").strip()
+        if not title:
+            z_ta = (post.get("zodiac_tamil") or "").strip()
+            z_en = (post.get("zodiac_english") or "").strip()
+            cat = (post.get("category") or "").strip()
+            if z_ta or z_en:
+                z_label = f"{z_ta} ({z_en})".strip() if (z_ta and z_en) else (z_ta or z_en)
+                title = f"{z_label} — {cat}" if cat else z_label
+            elif caption:
+                title = caption.splitlines()[0][:100]
         file_size = os.path.getsize(media_path)
         upload_url = f"{self.GRAPH_VIDEO_BASE}/{page_id}/videos"
 
@@ -253,8 +263,8 @@ class FacebookPageAdapter(PlatformAdapter):
                         start_offset = int(t_data.get("start_offset", file_size))
                         end_offset = int(t_data.get("end_offset", file_size))
                 fin_data = {"upload_phase": "finish", "upload_session_id": session_id, "description": description, "access_token": access_token}
-                if post.get("title"):
-                    fin_data["title"] = post["title"]
+                if title:
+                    fin_data["title"] = title
                 fin_resp = requests.post(upload_url, data=fin_data, timeout=60)
                 resp_data, parse_err = self._parse_json_response(fin_resp)
                 status_code = fin_resp.status_code
@@ -262,8 +272,8 @@ class FacebookPageAdapter(PlatformAdapter):
             else:
                 video_id_from_start = ""
                 mp_data = {"description": description, "access_token": access_token}
-                if post.get("title"):
-                    mp_data["title"] = post["title"]
+                if title:
+                    mp_data["title"] = title
                 with open(media_path, "rb") as f:
                     resp = requests.post(
                         upload_url,
@@ -683,6 +693,27 @@ class YouTubeChannelAdapter(PlatformAdapter):
                     json=metadata,
                     timeout=60,
                 )
+                if init_resp.status_code == 401:
+                    tok_data = YouTubeService.get_account_token_data(channel_id) or {}
+                    rt = tok_data.get("refresh_token")
+                    if rt:
+                        ref = YouTubeService.refresh_access_token(rt)
+                        new_tok = ref.get("access_token") if isinstance(ref, dict) else None
+                        if new_tok:
+                            YouTubeService.update_account_access_token(channel_id, new_tok, expires_in=int(ref.get("expires_in") or 3600))
+                            access_token = new_tok
+                            init_resp = requests.post(
+                                self.UPLOAD_INIT_URL,
+                                params={"uploadType": "resumable", "part": "snippet,status"},
+                                headers={
+                                    "Authorization": f"Bearer {access_token}",
+                                    "Content-Type": "application/json; charset=UTF-8",
+                                    "X-Upload-Content-Length": str(file_size),
+                                    "X-Upload-Content-Type": "video/*",
+                                },
+                                json=metadata,
+                                timeout=60,
+                            )
                 if init_resp.status_code >= 400:
                     return {
                         "success": False,

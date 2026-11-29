@@ -19,6 +19,12 @@ def _make_mock_db(rows_by_platform):
             cur.fetchone.return_value = row
             return cur
 
+        def cursor(self):
+            return self
+
+        def commit(self):
+            pass
+
         def close(self):
             pass
 

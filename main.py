@@ -1932,9 +1932,15 @@ def refresh_account_authorization(platform: str):
         if not rt:
             raise ValueError("No refresh token stored")
         ref = YouTubeService.refresh_access_token(rt)
-        if ref.get("error") or not ref.get("access_token"):
-            raise ValueError((ref.get("error") or {}).get("message") or "Refresh failed")
-        YouTubeService.update_account_access_token(acc["account_id"], ref["access_token"])
+        if isinstance(ref, str):
+            new_tok = ref
+        elif isinstance(ref, dict):
+            if ref.get("error") or not ref.get("access_token"):
+                raise ValueError((ref.get("error") or {}).get("message") or "Refresh failed")
+            new_tok = ref["access_token"]
+        else:
+            raise ValueError("Refresh failed")
+        YouTubeService.update_account_access_token(acc["account_id"], new_tok)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Token refresh failed: {type(exc).__name__}")
     return {"account": _check_platform_health("youtube")}

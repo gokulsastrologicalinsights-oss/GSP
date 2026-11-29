@@ -4,6 +4,7 @@ deterministic replies via nlp_detector, duplicate prevention, and Safe Testing M
 """
 import os
 import json
+import time
 import uuid
 import logging
 from datetime import datetime, timedelta
@@ -419,20 +420,32 @@ class YouTubeService:
 
     @classmethod
     def get_valid_access_token(cls, account_id: str) -> Optional[str]:
-        """Returns a valid access token, automatically refreshing it if needed."""
+        """Returns a valid access token, automatically refreshing it if expired or near expiry."""
         token_data = cls.get_account_token_data(account_id)
         if not token_data:
             return None
 
         access_token = token_data.get("access_token")
         refresh_token = token_data.get("refresh_token")
+        expires_at = token_data.get("expires_at")
+        if refresh_token and expires_at:
+            try:
+                if time.time() >= float(expires_at) - 120:
+                    ref = cls.refresh_access_token(refresh_token)
+                    new_tok = ref.get("access_token") if isinstance(ref, dict) else None
+                    if new_tok:
+                        cls.update_account_access_token(account_id, new_tok, expires_in=int(ref.get("expires_in") or 3600))
+                        return new_tok
+            except Exception:
+                pass
         return access_token
 
     @classmethod
-    def update_account_access_token(cls, account_id: str, new_access_token: str):
+    def update_account_access_token(cls, account_id: str, new_access_token: str, expires_in: int = 3600):
         """Updates stored access token after a refresh."""
         token_data = cls.get_account_token_data(account_id) or {}
         token_data["access_token"] = new_access_token
+        token_data["expires_at"] = time.time() + max(60, int(expires_in))
         conn = database.get_connection()
         c = conn.cursor()
         c.execute(
@@ -719,8 +732,41 @@ class YouTubeService:
                             "youtube", channel_id, comment_id, author_name, template_id
                         )
                         if not allowed:
-                            final_status = "skipped_rate_limit"
-                            reason = rl_reason
+                            if rl_reason == "rate_limit_min_interval_120s" and reply_text:
+                                try:
+                                    q_conn = database.get_connection()
+                                    q_conn.execute(
+                                        """
+                                        CREATE TABLE IF NOT EXISTS queued_manual_replies (
+                                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                            platform TEXT NOT NULL,
+                                            comment_id TEXT NOT NULL UNIQUE,
+                                            reply_text TEXT NOT NULL,
+                                            selected_level TEXT DEFAULT 'custom',
+                                            status TEXT NOT NULL DEFAULT 'queued',
+                                            error_message TEXT,
+                                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                                            dispatched_at TIMESTAMP
+                                        )
+                                        """
+                                    )
+                                    q_conn.execute(
+                                        """
+                                        INSERT OR IGNORE INTO queued_manual_replies (platform, comment_id, reply_text, selected_level, status)
+                                        VALUES ('youtube', ?, ?, 'auto_template', 'queued')
+                                        """,
+                                        (comment_id, reply_text),
+                                    )
+                                    q_conn.commit()
+                                    q_conn.close()
+                                    final_status = "queued"
+                                    reason = "queued_120s_interval"
+                                except Exception:
+                                    final_status = "skipped_rate_limit"
+                                    reason = rl_reason
+                            else:
+                                final_status = "skipped_rate_limit"
+                                reason = rl_reason
                         elif access_token:
                             try:
                                 YouTubeService.record_quota_usage(YT_REPLY_INSERT_COST)
