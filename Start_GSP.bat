@@ -30,20 +30,6 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-echo [INFO] Local-first mode: no automatic public tunnel started.
-if defined GSP_PUBLIC_MEDIA_BASE_URL (
-    echo [INFO] Using explicit GSP_PUBLIC_MEDIA_BASE_URL=%GSP_PUBLIC_MEDIA_BASE_URL%
-) else (
-    echo [INFO] Instagram Reels public media URL is optional via GSP_PUBLIC_MEDIA_BASE_URL.
-)
-
-echo.
-echo Starting GSP Development server on http://127.0.0.1:8088 ...
-echo Database: %GSP_DB_PATH%
-echo Press Ctrl+C in this window to stop the server.
-echo.
-
-start "" http://127.0.0.1:8088
-python -m uvicorn main:app --host 127.0.0.1 --port 8088
+python gsp_launcher.py --app-port 8088 --media-port 8091
 
 pause

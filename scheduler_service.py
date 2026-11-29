@@ -312,7 +312,7 @@ class InstagramProfessionalAdapter(PlatformAdapter):
     label = "Instagram Professional"
     GRAPH_API_BASE = "https://graph.facebook.com/v27.0"
     POLL_INTERVAL_SECONDS = 5
-    POLL_TIMEOUT_SECONDS = 180
+    POLL_TIMEOUT_SECONDS = 300
 
     @staticmethod
     def _parse_json_response(resp) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -1857,7 +1857,7 @@ def retry_scheduled_post(post_id: int) -> Tuple[Optional[Dict[str, Any]], Option
     cursor.execute(
         """
         UPDATE scheduled_posts
-        SET status = ?, next_retry_at = NULL, error_message = NULL, error_category = NULL, updated_at = CURRENT_TIMESTAMP
+        SET status = ?, attempt_count = 0, next_retry_at = NULL, error_message = NULL, error_category = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
         """,
         (next_status, post_id),
