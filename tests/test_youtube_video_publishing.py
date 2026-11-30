@@ -70,9 +70,12 @@ def test_yt_resumable_upload_default_private_and_metadata(isolated_yt_db, monkey
             return {"id": "yt_vid_777"}
 
     def mock_post(url, params=None, headers=None, json=None, timeout=None):
-        captured["init_url"] = url
-        captured["params"] = params
-        captured["metadata"] = json
+        if "upload/youtube/v3/videos" in url:
+            captured["init_url"] = url
+            captured["params"] = params
+            captured["metadata"] = json
+        elif "commentThreads" in url:
+            captured["cta_comment"] = json
         return MockInitResp()
 
     def mock_put(url, headers=None, data=None, timeout=None):

@@ -156,7 +156,8 @@ def test_quota_exhaustion_cooldown_recovery_and_manual_reply_preservation(isolat
     assert aq_status == "pending"
 
     # Automatic recovery after PT midnight rollover (2 days later)
-    future_dt = datetime(2026, 11, 30, 15, 0, 0)
+    from datetime import timedelta
+    future_dt = datetime.now() + timedelta(days=2)
     qs_recovered = YouTubeService.get_quota_status(now=future_dt)
     assert qs_recovered["quota_exhausted"] is False
     assert qs_recovered["quota_used_today"] == 0

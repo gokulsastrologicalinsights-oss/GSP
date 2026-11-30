@@ -192,12 +192,13 @@ def generate_reply_suggestion(
             }
 
         if intent == "general_inquiry":
+            wa_link = "https://wa.me/919444559071?text=Vanakkam%20I%20want%20consultation"
             if lang == "ta":
-                reply = f"வணக்கம்{greet_name}! {brand} குறித்த உங்கள் கேள்விக்கு நன்றி. தனிப்பட்ட வழிகாட்டுதலுக்கு எங்கள் WhatsApp எண்ணில் தொடர்பு கொள்ளவும்."
+                reply = f"வணக்கம்{greet_name}! {brand} குறித்த உங்கள் கேள்விக்கு நன்றி. தனிப்பட்ட வழிகாட்டுதலுக்கு WhatsApp-ல் கிளிக் செய்யுங்கள்: {wa_link}"
             elif lang == "tanglish":
-                reply = f"Vanakkam{greet_name}! {brand} patriya ungal kelvikku nandri. Thani-patta vivarangaluku WhatsApp-il thodarbu kollunga."
+                reply = f"Vanakkam{greet_name}! {brand} patriya ungal kelvikku nandri. Thani-patta vivarangaluku WhatsApp-il message pannunga: {wa_link}"
             else:
-                reply = f"Hello{greet_name}! Thanks for your question about {brand}. Feel free to reach out to us on WhatsApp for personalized details."
+                reply = f"Hello{greet_name}! Thanks for your question about {brand}. Click here to message us on WhatsApp for personalized details: {wa_link}"
             return {
                 "language": lang,
                 "sentiment": sentiment,
@@ -493,38 +494,48 @@ def generate_three_level_suggestions(
 
     if intent == "general_inquiry":
         topic_ref = f" ({topic})" if topic else ""
+        rasi_info = None
+        try:
+            import nlp_detector
+            rasi_info = nlp_detector.detect_rasi_mention(comment_text)
+        except Exception:
+            rasi_info = None
+        rasi_ta = f"{rasi_info['tamil']} ராசிக்கு " if rasi_info else ""
+        rasi_en = f"for {rasi_info['english']} Rasi " if rasi_info else ""
+        wa_link = "https://wa.me/919444559071?text=Vanakkam%20I%20want%20consultation"
         if lang == "ta":
-            short = f"வணக்கம்{greet}! உங்கள் கேள்விக்கு மிக்க நன்றி. 🙏"
+            short = f"வணக்கம்{greet}! {rasi_ta}உங்கள் கேள்விக்கு மிக்க நன்றி. WhatsApp: {wa_link} 🙏"
             medium = (
-                f"வணக்கம்{greet}! {brand} குறித்த உங்கள் கேள்விக்கு நன்றி{topic_ref}. "
-                f"சரியான விவரங்களுக்கு எங்கள் WhatsApp எண்ணில் தொடர்பு கொள்ளவும்."
+                f"வணக்கம்{greet}! {rasi_ta}{brand} குறித்த உங்கள் கேள்விக்கு நன்றி{topic_ref}. "
+                f"சரியான விவரங்களுக்கு WhatsApp-ல் கிளிக் செய்யுங்கள்: {wa_link}"
             )
             detailed = (
                 f"வணக்கம்{greet}! இந்தப் பதிவு தொடர்பான உங்கள் ஆர்வத்திற்கும் கேள்விக்கும் மிக்க நன்றி. "
                 f"ஒவ்வொருவருக்கும் தனிப்பட்ட விவரங்கள் மாறுபடும் என்பதால், பொது வெளியில் தவறான தகவல்களைத் தவிர்க்கிறோம். "
-                f"தனிப்பட்ட வழிகாட்டுதலுக்கும் கட்டண விவரங்களுக்கும் எங்கள் {brand} WhatsApp குழுவை தொடர்பு கொள்ளுங்கள்."
+                f"தனிப்பட்ட வழிகாட்டுதலுக்கும் கட்டண விவரங்களுக்கும் {brand} WhatsApp-ல் தொடர்பு கொள்ளுங்கள்: {wa_link}"
             )
         elif lang == "tanglish":
-            short = f"Vanakkam{greet}! Ungal kelvikku mikka nandri. 🙏"
+            rasi_tg = f"{rasi_info['english']} ({rasi_info['tamil']}) Rasi-kku " if rasi_info else ""
+            short = f"Vanakkam{greet}! {rasi_tg}Ungal kelvikku mikka nandri. WhatsApp: {wa_link} 🙏"
             medium = (
-                f"Vanakkam{greet}! {brand} patriya ungal kelvikku nandri{topic_ref}. "
-                f"Thani-patta vivarangalukku engal WhatsApp-il thodarbu kollunga."
+                f"Vanakkam{greet}! {rasi_tg}{brand} patriya ungal kelvikku nandri{topic_ref}. "
+                f"Thani-patta vivarangalukku WhatsApp-il message pannunga: {wa_link}"
             )
             detailed = (
                 f"Vanakkam{greet}! Indha post{topic_ref} patri ketta ungal kelvikku romba nandri. "
                 f"Ovvoruvarukkum vivarangal verupadum enbadhaal, sariyana thagavalgalai thanipattamuraiyil pagirgirom. "
-                f"Melum vivarangalukkum vazhikaattudhalukkum {brand} WhatsApp-il message pannunga, udane help panrom."
+                f"Melum vivarangalukkum vazhikaattudhalukkum {brand} WhatsApp-il message pannunga: {wa_link}"
             )
         else:
-            short = f"Hello{greet}! Thanks for asking—we'd be happy to help. 🙏"
+            short = f"Hello{greet}! Thanks for asking {rasi_en}—message us on WhatsApp: {wa_link} 🙏"
             medium = (
-                f"Hello{greet}! Thank you for your question about {brand}{topic_ref}. "
-                f"Please message us on WhatsApp so we can share the exact details with you."
+                f"Hello{greet}! Thank you for your question {rasi_en}about {brand}{topic_ref}. "
+                f"Message us on WhatsApp for exact details: {wa_link}"
             )
             detailed = (
                 f"Hello{greet}! Thank you for reaching out with your question{topic_ref}. "
                 f"Because details can vary depending on your specific requirements, we prefer sharing personalized guidance directly rather than guessing in comments. "
-                f"Feel free to connect with {brand} on WhatsApp and our team will be glad to assist you."
+                f"Connect with {brand} on WhatsApp here: {wa_link}"
             )
         return {
             "language": raw_lang,

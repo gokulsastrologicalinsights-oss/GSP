@@ -2374,6 +2374,39 @@ def create_lead(data: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optiona
         conn.close()
 
 
+def capture_lead_from_comment(
+    platform: str,
+    account_id: str,
+    comment_id: str,
+    author_name: Optional[str],
+    comment_text: str,
+    detected_language: Optional[str],
+    detected_intent: Optional[str],
+    rasi_label: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Auto-capture a consultation lead from a relevant comment (deduplicated by comment_id)."""
+    intent = (detected_intent or "").lower()
+    if intent not in ("fee_enquiry", "astrology_consultation", "marriage_enquiry") and not rasi_label:
+        return None
+    category = f"Astrology Consultation ({rasi_label})" if rasi_label else "Astrology Consultation"
+    lead, _ = create_lead(
+        {
+            "business_type": "astrology",
+            "platform": platform,
+            "account_id": account_id or "default",
+            "source_comment_id": comment_id,
+            "customer_name": author_name or "Commenter",
+            "customer_username": author_name,
+            "enquiry_category": category,
+            "original_message": comment_text,
+            "detected_language": detected_language or "ta",
+            "lead_status": "New",
+            "priority": "High" if intent == "fee_enquiry" else "Medium",
+        }
+    )
+    return lead
+
+
 def get_leads(
     business_type: Optional[str] = None,
     platform: Optional[str] = None,
@@ -3434,6 +3467,16 @@ def send_inbox_reply(
             valid_token = YouTubeService.get_valid_access_token(resolved_account_id) or access_token
             YouTubeService.record_quota_usage(YT_REPLY_INSERT_COST)
             api_res = YouTubeService.send_reply(cid, text, valid_token)
+            if isinstance((api_res or {}).get("error"), dict) and api_res["error"].get("code") == 401:
+                tok_data = YouTubeService.get_account_token_data(resolved_account_id) or {}
+                rt = tok_data.get("refresh_token")
+                if rt:
+                    ref = YouTubeService.refresh_access_token(rt)
+                    new_tok = ref.get("access_token") if isinstance(ref, dict) else None
+                    if new_tok:
+                        YouTubeService.update_account_access_token(resolved_account_id, new_tok, expires_in=int(ref.get("expires_in") or 3600))
+                        valid_token = new_tok
+                        api_res = YouTubeService.send_reply(cid, text, valid_token)
             if isinstance((api_res or {}).get("error"), dict) and YouTubeService.is_quota_error(api_res["error"]):
                 YouTubeService.mark_quota_exhausted()
             access_token = valid_token

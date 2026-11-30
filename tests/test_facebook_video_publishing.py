@@ -65,9 +65,10 @@ def test_successful_mocked_upload_and_caption_and_local_file_preserved(isolated_
             return {"id": "fb_vid_999"}
 
     def mock_post(url, data=None, files=None, timeout=None):
-        captured["url"] = url
-        captured["data"] = data
-        captured["has_file"] = "source" in (files or {})
+        if not url.endswith("/comments"):
+            captured["url"] = url
+            captured["data"] = data
+            captured["has_file"] = "source" in (files or {})
         return MockResp()
 
     monkeypatch.setattr(requests, "post", mock_post)
@@ -223,6 +224,8 @@ def test_facebook_108mb_chunked_resumable_upload_flow(isolated_fb_db, monkeypatc
             return self._payload
 
     def fake_post(url, data=None, files=None, timeout=None):
+        if url.endswith("/comments"):
+            return FakeResp(200, {"id": "fb_cmt_108"})
         phase = (data or {}).get("upload_phase")
         phases.append(phase)
         if phase == "start":

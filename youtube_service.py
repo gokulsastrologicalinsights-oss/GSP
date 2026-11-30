@@ -693,6 +693,21 @@ class YouTubeService:
         # 4. Route complaints, abuse, or uncertain intent to manual review
         if action_status == "review_required":
             final_status = "review_required"
+            try:
+                rasi_hit = nlp_detector.detect_rasi_mention(message)
+                rasi_lbl = f"{rasi_hit['tamil']} ({rasi_hit['english']})" if rasi_hit else None
+                database.capture_lead_from_comment(
+                    platform="youtube",
+                    account_id=channel_id,
+                    comment_id=comment_id,
+                    author_name=author_name,
+                    comment_text=message,
+                    detected_language=lang,
+                    detected_intent=intent,
+                    rasi_label=rasi_lbl,
+                )
+            except Exception:
+                pass
         elif action_status == "reply_ready":
             if is_kill_switch:
                 final_status = "review_required"

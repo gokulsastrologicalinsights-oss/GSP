@@ -482,3 +482,34 @@ def classify_for_auto_reply(
             return (lang, sub_intent, contextual_reply, "reply_ready", tpl_id, None)
 
     return (lang, intent, reply_text, action_status, template_id, reason)
+
+
+RASI_MENTION_TABLE: List[Tuple[str, str, Tuple[str, ...]]] = [
+    ("மேஷம்", "Aries", ("மேஷம்", "mesham", "aries")),
+    ("ரிஷபம்", "Taurus", ("ரிஷபம்", "rishabam", "rishab", "taurus")),
+    ("மிதுனம்", "Gemini", ("மிதுனம்", "mithunam", "midhunam", "gemini")),
+    ("கடகம்", "Cancer", ("கடகம்", "kadagam", "katakam", "cancer")),
+    ("சிம்மம்", "Leo", ("சிம்மம்", "simmam", "simham", "leo")),
+    ("கன்னி", "Virgo", ("கன்னி", "kanni", "virgo")),
+    ("துலாம்", "Libra", ("துலாம்", "thulam", "tula", "libra")),
+    ("விருச்சிகம்", "Scorpio", ("விருச்சிகம்", "viruchigam", "vrischika", "scorpio")),
+    ("தனுசு", "Sagittarius", ("தனுசு", "dhanusu", "thanusu", "sagittarius")),
+    ("மகரம்", "Capricorn", ("மகரம்", "magaram", "makaram", "capricorn")),
+    ("கும்பம்", "Aquarius", ("கும்பம்", "kumbam", "kumbham", "aquarius")),
+    ("மீனம்", "Pisces", ("மீனம்", "meenam", "minam", "pisces")),
+]
+
+
+def detect_rasi_mention(text: str) -> Optional[Dict[str, str]]:
+    """Detects a Tamil, Tanglish, or English Rasi mention in a user comment."""
+    if not text:
+        return None
+    lower = normalize_text(text).lower()
+    for tamil_name, english_name, aliases in RASI_MENTION_TABLE:
+        for alias in aliases:
+            if TAMIL_CHAR_PATTERN.search(alias):
+                if alias in lower:
+                    return {"tamil": tamil_name, "english": english_name}
+            elif re.search(rf"\b{re.escape(alias)}\b", lower):
+                return {"tamil": tamil_name, "english": english_name}
+    return None

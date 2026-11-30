@@ -300,6 +300,15 @@ class FacebookPageAdapter(PlatformAdapter):
 
             ext_id = str(resp_data.get("id") or video_id_from_start or "")
             permalink = f"https://www.facebook.com/{page_id}/videos/{ext_id}/" if ext_id else None
+            if ext_id:
+                try:
+                    requests.post(
+                        f"https://graph.facebook.com/v27.0/{ext_id}/comments",
+                        data={"message": YOUTUBE_FIRST_COMMENT_CTA, "access_token": access_token},
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
             return {
                 "success": True,
                 "status": "published",
@@ -518,7 +527,7 @@ class InstagramProfessionalAdapter(PlatformAdapter):
                 return {"success": False, "status": "failed", "external_post_id": container_id, "permalink": None, "error": f"Instagram publish failed: {err_msg}"}
             media_id = str(p_data["id"])
 
-            # 4. Fetch permalink
+            # 4. Fetch permalink & post clickable CTA first comment (best-effort)
             permalink = None
             try:
                 m_resp = requests.get(
@@ -528,6 +537,14 @@ class InstagramProfessionalAdapter(PlatformAdapter):
                 )
                 if m_resp.status_code < 400:
                     permalink = m_resp.json().get("permalink")
+            except Exception:
+                pass
+            try:
+                requests.post(
+                    f"{self.GRAPH_API_BASE}/{media_id}/comments",
+                    data={"message": YOUTUBE_FIRST_COMMENT_CTA, "access_token": access_token},
+                    timeout=15,
+                )
             except Exception:
                 pass
 
@@ -794,6 +811,30 @@ class YouTubeChannelAdapter(PlatformAdapter):
                 }
 
             vid_id = str(resp_data["id"])
+            # Best-effort clickable CTA first comment on newly uploaded YouTube videos
+            try:
+                if YOUTUBE_FIRST_COMMENT_CTA and YouTubeService.can_send_youtube_reply()[0]:
+                    requests.post(
+                        "https://www.googleapis.com/youtube/v3/commentThreads",
+                        params={"part": "snippet"},
+                        headers={
+                            "Authorization": f"Bearer {access_token}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "snippet": {
+                                "channelId": channel_id,
+                                "videoId": vid_id,
+                                "topLevelComment": {
+                                    "snippet": {"textOriginal": YOUTUBE_FIRST_COMMENT_CTA}
+                                },
+                            }
+                        },
+                        timeout=15,
+                    )
+                    YouTubeService.record_quota_usage(50)
+            except Exception:
+                pass
             return {
                 "success": True,
                 "status": "published",
@@ -865,8 +906,15 @@ def detect_zodiac_from_filename(filename: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+CONSULTATION_WHATSAPP_LINK = "https://wa.me/919444559071?text=Vanakkam%20I%20want%20consultation"
 CONSULTATION_CONTACT_BLOCK = (
-    "ஜோதிட ஆலோசனை மற்றும் ஆன்லைன் கன்சல்டேஷனுக்கு:\n"
+    "🔮 தனிப்பட்ட ஜாதகம், திருமணப் பொருத்தம், சிசேரியன் முகூர்த்தம் & ஆன்லைன் ஜோதிட ஆலோசனைக்கு:\n"
+    f"👉 Click WhatsApp: {CONSULTATION_WHATSAPP_LINK}\n"
+    "📞 WhatsApp: +91 94445 59071"
+)
+YOUTUBE_FIRST_COMMENT_CTA = (
+    "🔮 தனிப்பட்ட ஜாதகம், திருமணப் பொருத்தம், சிசேரியன் முகூர்த்தம் & ஆன்லைன் ஜோதிட ஆலோசனைக்கு கீழே உள்ள லிங்கை கிளிக் செய்யுங்கள்:\n"
+    f"👉 {CONSULTATION_WHATSAPP_LINK}\n"
     "📞 WhatsApp: +91 94445 59071"
 )
 ASTROLOGY_BRAND_NAME = "Gokul's Astrological Insights"
@@ -923,8 +971,14 @@ def generate_caption_and_hashtags(zodiac_index: int, category: str) -> Dict[str,
     english = sign["english"]
     eng_tag = english.replace(" ", "")
 
+    variant_idx = (zodiac_index + datetime.now().isocalendar().week) % 3
     if category == "Weekly Rasi Palan":
-        hook = f"✨ {tamil} ({english}) ராசி அன்பர்களே! இந்த வார ராசி பலன்! 🙏"
+        weekly_hooks = [
+            f"✨ {tamil} ({english}) ராசி அன்பர்களே! இந்த வார ராசி பலன்! 🙏",
+            f"🌟 {tamil} ({english}) ராசிக்காரர்களுக்கு இந்த வாரம் எப்படி இருக்கும்? முழு பலன்கள்! 🙏",
+            f"🔮 {tamil} ({english}) ராசி — இந்த வார சுப பலன்கள் & கவனிக்க வேண்டியவை! ✨",
+        ]
+        hook = weekly_hooks[variant_idx]
         intro = (
             f"{tamil} ({english}) ராசிக்காரர்களுக்கான இந்த வார ராசி பலன் பற்றிய "
             "முக்கிய தகவல்கள், கவனிக்க வேண்டிய விஷயங்கள் மற்றும் பொதுவான வழிகாட்டுதல்கள் "
@@ -932,7 +986,12 @@ def generate_caption_and_hashtags(zodiac_index: int, category: str) -> Dict[str,
         )
         cat_tags = ["#வாரராசிபலன்", "#WeeklyRasiPalan"]
     elif category == "Monthly Rasi Palan":
-        hook = f"✨ {tamil} ({english}) ராசி அன்பர்களே! இந்த மாத ராசி பலன்! 🙏"
+        monthly_hooks = [
+            f"✨ {tamil} ({english}) ராசி அன்பர்களே! இந்த மாத ராசி பலன்! 🙏",
+            f"🌟 {tamil} ({english}) ராசி — இந்த மாத கிரக மாற்றம் & முழு பலன்கள்! 🙏",
+            f"🔮 {tamil} ({english}) ராசிக்காரர்களுக்கு இந்த மாதம் தரும் முக்கிய வாய்ப்புகள்! ✨",
+        ]
+        hook = monthly_hooks[variant_idx]
         intro = (
             f"{tamil} ({english}) ராசிக்காரர்களுக்கான இந்த மாத ராசி பலன் பற்றிய "
             "முக்கிய தகவல்கள், கவனிக்க வேண்டிய விஷயங்கள் மற்றும் பொதுவான வழிகாட்டுதல்கள் "
@@ -940,7 +999,12 @@ def generate_caption_and_hashtags(zodiac_index: int, category: str) -> Dict[str,
         )
         cat_tags = ["#மாதராசிபலன்", "#MonthlyRasiPalan"]
     elif category == "Zodiac Characteristics":
-        hook = f"✨ {tamil} ({english}) ராசியின் சிறப்பம்சங்கள் மற்றும் குணநலன்கள்! 🙏"
+        char_hooks = [
+            f"✨ {tamil} ({english}) ராசியின் சிறப்பம்சங்கள் மற்றும் குணநலன்கள்! 🙏",
+            f"🌟 {tamil} ({english}) ராசிக்காரர்களின் உண்மையான பலம் & குணங்கள்! 🙏",
+            f"🔮 {tamil} ({english}) ராசி பிறந்தவர்களின் தனித்துவமான குணநலன்கள்! ✨",
+        ]
+        hook = char_hooks[variant_idx]
         intro = (
             f"{tamil} ({english}) ராசிக்காரர்களின் இயல்பான குணநலன்கள், பலம் மற்றும் "
             "முக்கிய சிறப்பம்சங்கள் பற்றிய முழுமையான தகவல்கள் இந்த வீடியோவில் பகிரப்பட்டுள்ளன."
@@ -1416,10 +1480,21 @@ def _compute_shared_available_slots(
         except Exception:
             pass
 
+    has_youtube = any(str(ak).startswith("youtube:") for ak in account_keys)
+    yt_daily_cap = 5 if has_youtube else 0
+    day_counts: Dict[str, int] = {}
+    for iso_ts in occupied:
+        d_key = str(iso_ts)[:10]
+        day_counts[d_key] = day_counts.get(d_key, 0) + 1
+
     assigned: List[str] = []
     day_offset = 0
     while len(assigned) < count and day_offset < 180:
         candidate_date = (now + timedelta(days=day_offset)).date()
+        date_key = candidate_date.isoformat()
+        if yt_daily_cap and day_counts.get(date_key, 0) >= yt_daily_cap:
+            day_offset += 1
+            continue
         weekday = candidate_date.weekday()
         if weekday not in enabled_days:
             day_offset += 1
@@ -1438,6 +1513,8 @@ def _compute_shared_available_slots(
         for slot in day_slots:
             if len(assigned) >= count:
                 break
+            if yt_daily_cap and day_counts.get(date_key, 0) >= yt_daily_cap:
+                break
             if weekly_goal > 0 and week_counts.get(wk_key, 0) >= weekly_goal:
                 break
             hh_mm = slot["slot_time"]
@@ -1454,6 +1531,7 @@ def _compute_shared_available_slots(
             if iso_str not in occupied and iso_str not in assigned:
                 assigned.append(iso_str)
                 week_counts[wk_key] = week_counts.get(wk_key, 0) + 1
+                day_counts[date_key] = day_counts.get(date_key, 0) + 1
                 occupied.add(iso_str)
         day_offset += 1
 
@@ -3244,4 +3322,63 @@ def get_scheduler_dashboard(
             "auth_required": sum(1 for p in failed_posts if p.get("status") == "auth_required"),
             "failed": sum(1 for p in failed_posts if p.get("status") == "failed"),
         },
+    }
+
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
+
+
+def scan_watched_folder(
+    folder_path: str,
+    category: str = "Weekly Rasi Palan",
+    include_existing: bool = False,
+) -> Dict[str, Any]:
+    """Scan a local folder for Rasi video files and prepare ready-to-schedule items."""
+    clean_dir = os.path.abspath((folder_path or "").strip())
+    if not clean_dir or not os.path.isdir(clean_dir):
+        return {"folder": clean_dir, "items": [], "skipped_existing": 0, "error": "Folder not found"}
+
+    existing_names = set()
+    if not include_existing:
+        conn = database.get_connection()
+        rows = conn.execute(
+            "SELECT DISTINCT original_filename FROM scheduled_posts WHERE status NOT IN ('cancelled', 'failed')"
+        ).fetchall()
+        conn.close()
+        existing_names = {str(r["original_filename"] or "").lower() for r in rows}
+
+    items: List[Dict[str, Any]] = []
+    skipped_existing = 0
+    for entry in sorted(os.listdir(clean_dir)):
+        full_path = os.path.join(clean_dir, entry)
+        if not os.path.isfile(full_path):
+            continue
+        ext = os.path.splitext(entry)[1].lower()
+        if ext not in VIDEO_EXTENSIONS:
+            continue
+        if entry.lower() in existing_names:
+            skipped_existing += 1
+            continue
+        detected = detect_zodiac_from_filename(entry)
+        if not detected:
+            continue
+        cap_data = generate_caption_and_hashtags(detected["index"], category)
+        items.append({
+            "original_filename": entry,
+            "media_path": full_path,
+            "file_size_bytes": os.path.getsize(full_path),
+            "zodiac_index": detected["index"],
+            "zodiac_tamil": detected["tamil"],
+            "zodiac_english": detected["english"],
+            "category": category,
+            "caption": cap_data["caption"],
+            "hashtags": cap_data["hashtags"],
+        })
+
+    items.sort(key=lambda x: x["zodiac_index"])
+    return {
+        "folder": clean_dir,
+        "count": len(items),
+        "skipped_existing": skipped_existing,
+        "items": items,
     }

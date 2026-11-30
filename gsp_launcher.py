@@ -143,8 +143,11 @@ def main() -> int:
                 webbrowser.open(app_url)
             return 0
 
+        uvicorn_cmd = [sys.executable, "-m", "uvicorn", "main:app", "--host", args.host, "--port", str(args.app_port)]
+        if args.app_port == 8088:
+            uvicorn_cmd.append("--reload")
         app_proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "main:app", "--host", args.host, "--port", str(args.app_port)],
+            uvicorn_cmd,
             env=env,
         )
 

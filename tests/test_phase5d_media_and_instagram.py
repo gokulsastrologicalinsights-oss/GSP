@@ -181,6 +181,8 @@ def test_instagram_polling_delays_429_timeout_and_container_reuse(sample_media, 
     post_calls = []
 
     def fake_post(url, data=None, timeout=None):
+        if url.endswith("/comments"):
+            return MagicMock(status_code=200, json=lambda: {"id": "ig_cmt_77"}, text='{"id":"ig_cmt_77"}')
         post_calls.append(url)
         if url.endswith("/media_publish"):
             assert data["creation_id"] == "existing_cont_77"

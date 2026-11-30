@@ -2088,6 +2088,24 @@ def get_sync_history_endpoint(limit: int = 50):
     return {"history": sync_service.get_sync_history(limit=limit)}
 
 
+class ScanWatchedFolderRequest(BaseModel):
+    folder_path: str
+    category: str = "Weekly Rasi Palan"
+    include_existing: bool = False
+
+
+@app.post("/api/auto-post/scan-folder")
+def scan_watched_folder_endpoint(req: ScanWatchedFolderRequest):
+    result = scheduler_service.scan_watched_folder(
+        req.folder_path,
+        category=req.category,
+        include_existing=req.include_existing,
+    )
+    if result.get("error"):
+        raise HTTPException(status_code=400, detail=result["error"])
+    return result
+
+
 @app.get("/")
 def serve_home():
     index_file = os.path.join(static_dir, "index.html")

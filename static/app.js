@@ -60,6 +60,8 @@ async function loadStatus() {
     state.igAutoReplyEnabled = !!data.ig_auto_reply_enabled;
     state.ytAutoReplyEnabled = !!data.yt_auto_reply_enabled;
     state.safeTestMode = data.safe_test_mode;
+    const modeLbl = document.getElementById('sidebarModeLabel');
+    if (modeLbl) modeLbl.textContent = data.safe_test_mode ? 'Safe Test Mode' : 'Live Mode';
     state.stats = data.stats;
     if (window.GSPUI && typeof window.GSPUI.initTheme === 'function') {
       window.GSPUI.initTheme(data.ui_theme);
