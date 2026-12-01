@@ -678,25 +678,29 @@ async function loadAccountSyncControls() {
       return;
     }
     container.innerHTML = `
-      <div style="padding:10px;border-bottom:1px solid #e2e8f0;background:#f8fafc;">
-        <div style="font-weight:600;font-size:13px;margin-bottom:8px;">Account Auto-Sync (30 min) & Reply Mode</div>
-        <div style="display:flex;flex-wrap:wrap;gap:10px;">
+      <div class="ci-sync-strip">
+        <div class="ci-sync-cards">
           ${accounts.map(acc => `
-            <div style="border:1px solid #cbd5e1;border-radius:8px;padding:8px 10px;background:#fff;min-width:260px;font-size:12px;">
-              <div style="font-weight:600;">${acc.platform.toUpperCase()} — ${acc.account_name || acc.account_id}</div>
-              <div style="color:#475569;margin:4px 0;">
-                Last sync: ${acc.last_successful_sync_ist || 'Never'}<br/>
-                Next sync: ${acc.next_sync_ist || 'Pending'}<br/>
-                Processed: ${acc.comments_processed || 0} | Auto-sent: ${acc.auto_replies_sent || 0} | Review: ${acc.manual_review_count || 0} | Failed: ${acc.failed_sync_count || 0}
+            <div class="ci-sync-card">
+              <div class="ci-sync-card-top">
+                <span class="ci-sync-plat">${acc.platform.toUpperCase()}</span>
+                <span class="ci-sync-name" title="${acc.account_name || acc.account_id}">${acc.account_name || acc.account_id}</span>
               </div>
-              <div style="display:flex;gap:6px;align-items:center;margin-top:6px;">
-                <label><input type="checkbox" ${acc.auto_sync_enabled ? 'checked' : ''} onchange="updateAccountSyncSetting('${acc.platform}','${acc.account_id}',{auto_sync_enabled:this.checked})"/> Auto-Sync</label>
-                <select onchange="updateAccountSyncSetting('${acc.platform}','${acc.account_id}',{reply_mode:this.value})" style="font-size:11px;padding:2px;">
+              <div class="ci-sync-meta">
+                <span>Last: ${acc.last_successful_sync_ist || 'Never'}</span> ·
+                <span>Next: ${acc.next_sync_ist || 'Pending'}</span>
+              </div>
+              <div class="ci-sync-stats">
+                Processed: <b>${acc.comments_processed || 0}</b> · Auto: <b>${acc.auto_replies_sent || 0}</b> · Review: <b>${acc.manual_review_count || 0}</b> · Failed: <b>${acc.failed_sync_count || 0}</b>
+              </div>
+              <div class="ci-sync-actions">
+                <label class="ci-sync-toggle"><input type="checkbox" ${acc.auto_sync_enabled ? 'checked' : ''} onchange="updateAccountSyncSetting('${acc.platform}','${acc.account_id}',{auto_sync_enabled:this.checked})"/> Auto-Sync</label>
+                <select class="ci-select sm" onchange="updateAccountSyncSetting('${acc.platform}','${acc.account_id}',{reply_mode:this.value})">
                   <option value="MANUAL_APPROVAL" ${acc.reply_mode === 'MANUAL_APPROVAL' ? 'selected' : ''}>Manual Approval</option>
                   <option value="AUTOMATIC_REPLY" ${acc.reply_mode === 'AUTOMATIC_REPLY' ? 'selected' : ''}>Automatic Reply</option>
                   <option value="DISABLED" ${acc.reply_mode === 'DISABLED' ? 'selected' : ''}>Disabled</option>
                 </select>
-                <button onclick="triggerAccountSyncNow('${acc.platform}','${acc.account_id}')" style="font-size:11px;padding:2px 6px;cursor:pointer;">Sync Now</button>
+                <button type="button" class="secondary-btn sm" onclick="triggerAccountSyncNow('${acc.platform}','${acc.account_id}')">Sync Now</button>
               </div>
             </div>
           `).join("")}
